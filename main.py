@@ -5,10 +5,10 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-AI_KEY = os.environ["OPENAI_API_KEY"]
-AI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+AI_KEY = os.environ["GEMINI_API_KEY"]
+AI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 
-ai_client = AsyncOpenAI(api_key=AI_KEY)
+ai_client = AsyncOpenAI(api_key=AI_KEY, base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
 user_histories = {}
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -34,7 +34,10 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         bot_reply = response.choices[0].message.content
         history.append({"role": "assistant", "content": bot_reply})
         user_histories[user_id] = history
-        await update.message.reply_text(bot_reply, parse_mode="Markdown")
+        try:
+            await update.message.reply_text(bot_reply, parse_mode="Markdown")
+        except Exception:
+            await update.message.reply_text(bot_reply)
     except Exception as e:
         await update.message.reply_text(f"⚠️ Lỗi API: {str(e)}")
 
