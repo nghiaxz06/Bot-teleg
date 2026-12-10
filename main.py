@@ -1,12 +1,14 @@
+import os
 import logging
 from openai import AsyncOpenAI
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
-BOT_TOKEN = "8927851164:AAHesbpI7l35bQK3lipsXGchSM1ZZPHcYxQ"
-AI_KEY = "sk-xt-2f6b9f211783e2ede0371cb495fa41ce20e48af296d962f8"
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+AI_KEY = os.environ["OPENAI_API_KEY"]
+AI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 
-ai_client = AsyncOpenAI(api_key=AI_KEY, base_url="https://api.xkiro.com/v1")
+ai_client = AsyncOpenAI(api_key=AI_KEY)
 user_histories = {}
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -26,7 +28,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     try:
         response = await ai_client.chat.completions.create(
-            model="qwen/qwen3.8-max:free",
+            model=AI_MODEL,
             messages=[{"role": "system", "content": "Mày là AI Nghiaxz Dev. Trả lời ngắn gọn."}] + history
         )
         bot_reply = response.choices[0].message.content
