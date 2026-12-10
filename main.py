@@ -6,7 +6,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, ContextTyp
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 AI_KEY = os.environ["GEMINI_API_KEY"]
-AI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+AI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 ai_client = AsyncOpenAI(api_key=AI_KEY, base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
 user_histories = {}
