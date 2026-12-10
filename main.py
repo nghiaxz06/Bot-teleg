@@ -4,11 +4,14 @@ from openai import AsyncOpenAI
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-AI_KEY = os.environ["GEMINI_API_KEY"]
-AI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+# Lấy key từ biến môi trường (sẽ cài trên Railway)
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+AI_KEY = os.getenv("AI_KEY")
 
-ai_client = AsyncOpenAI(api_key=AI_KEY, base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
+AI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+MODEL = "gemini-1.5-flash"
+
+ai_client = AsyncOpenAI(api_key=AI_KEY, base_url=AI_URL)
 user_histories = {}
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -28,16 +31,13 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     try:
         response = await ai_client.chat.completions.create(
-            model=AI_MODEL,
+            model=MODEL,
             messages=[{"role": "system", "content": "Mày là AI Nghiaxz Dev. Trả lời ngắn gọn."}] + history
         )
         bot_reply = response.choices[0].message.content
         history.append({"role": "assistant", "content": bot_reply})
         user_histories[user_id] = history
-        try:
-            await update.message.reply_text(bot_reply, parse_mode="Markdown")
-        except Exception:
-            await update.message.reply_text(bot_reply)
+        await update.message.reply_text(bot_reply, parse_mode="Markdown")
     except Exception as e:
         await update.message.reply_text(f"⚠️ Lỗi API: {str(e)}")
 
