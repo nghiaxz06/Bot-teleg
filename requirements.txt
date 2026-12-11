@@ -3,4 +3,3 @@ openai
 requests
 beautifulsoup4
 lief
-frida
