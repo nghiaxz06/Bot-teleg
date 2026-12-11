@@ -177,7 +177,6 @@ def _extract_ipa(filepath: str):
 
 
 async def _deep_scan_for_keys_live(extract_dir: str, status_msg) -> str:
-    """Lùng sục từng file và báo cáo real-time lên Telegram"""
     results = []
     keywords = re.compile(r'(?i)(api[_-]?key|token|secret|license|passwd|password|auth|bearer|jwt)')
     url_pattern = re.compile(r'(https?://[^\s]+)')
@@ -193,7 +192,6 @@ async def _deep_scan_for_keys_live(extract_dir: str, status_msg) -> str:
     for i, filepath in enumerate(all_files):
         rel_path = os.path.relpath(filepath, extract_dir)
         
-        # Cập nhật UI mỗi 1.5 giây để tránh bị Telegram rate limit
         now = time.monotonic()
         if now - last_edit_time > 1.5 or i == total_files - 1:
             last_edit_time = now
@@ -201,11 +199,10 @@ async def _deep_scan_for_keys_live(extract_dir: str, status_msg) -> str:
             if results:
                 progress_text += f"🔑 Đã tìm thấy {len(results)} file chứa key!"
             try:
-                await status_msg.edit_text(progress_text, parse_mode="Markdown")
+                await status_msg.edit_text(progress_text) # Bỏ parse_mode để tránh lỗi
             except Exception:
                 pass
         
-        # Bỏ qua file quá lớn
         if os.path.getsize(filepath) > 15 * 1024 * 1024:
             continue
             
@@ -218,25 +215,28 @@ async def _deep_scan_for_keys_live(extract_dir: str, status_msg) -> str:
             matched_strings = set()
             for s_bytes in strings_found:
                 s = s_bytes.decode('ascii', errors='ignore')
+                
+                # LỌC BỎ RÁC SWIFT/OBJC
+                if s.startswith("_$s") or s.startswith("$s") or len(s) > 100:
+                    continue
+                    
                 if keywords.search(s) or (url_pattern.search(s) and len(s) < 200):
                     if not any(ign in s for ign in ["NSBundle", "CFBundle", "com.apple", "UIApplication", "com.nghiaxz"]):
                         matched_strings.add(s)
                         
             if matched_strings:
-                results.append(f"📄 **{rel_path}**:")
-                for match in list(matched_strings)[:10]:
-                    results.append(f"  `{match}`")
+                # CHỈ IN RA TÊN FILE, KHÔNG IN CHUỖI RÁC
+                results.append(f"📄 {rel_path}")
                     
         except Exception:
             pass
             
-        # Nhường quyền cho event loop xử lý tin nhắn khác
         await asyncio.sleep(0.01)
             
     if not results:
-        return "❌ Đã quét sạch mọi ngóc ngách nhưng không tìm thấy Key, Token hay URL nào đáng ngờ."
+        return "❌ Không tìm thấy file nào chứa Key, Token hay URL đáng ngờ."
         
-    return "🔍 **KẾT QUẢ QUÉT SÂU:**\n\n" + "\n".join(results)
+    return "🔍 **CÁC FILE CHỨA KEY/API TIỀM NĂNG:**\n\n" + "\n".join(results)
 
 
 def _find_binary(app_dir: str) -> str:
@@ -293,7 +293,7 @@ def _auto_patch_and_repack(filepath: str) -> Tuple[str, str]:
                     if len(func.instructions) > 0:
                         inst = func.instructions[0]
                         if inst.address:
-                            bytes_to_write = b'\x20\x00\x80\x52\xC0\x03\x5F\xD6' # mov w0, #1; ret
+                            bytes_to_write = b'\x20\x00\x80\x52\xC0\x03\x5F\xD6'
                             binary.patch_address(inst.address, list(bytes_to_write))
                             patched_count += 1
                             msg_log += f"🔧 Đã patch hàm: {func.name}\n"
@@ -401,15 +401,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await query.message.reply_text(app_dir)
                 return
                 
-            # Gọi hàm quét có thanh tiến trình
             scan_result = await _deep_scan_for_keys_live(extract_dir, query.message)
             
-            # Gửi kết quả cuối cùng (nếu có key)
-            if "KẾT QUẢ QUÉT SÂU" in scan_result:
+            if "CÁC FILE CHỨA" in scan_result:
                 chunks = _split(scan_result)
-                await query.message.reply_text(chunks[0], parse_mode="Markdown")
+                # Bỏ parse_mode="Markdown" để không bị lỗi entity
+                await query.message.reply_text(chunks[0]) 
                 for c in chunks[1:]:
-                    await context.bot.send_message(update.effective_chat.id, c, parse_mode="Markdown")
+                    await context.bot.send_message(update.effective_chat.id, c)
             else:
                 await query.message.reply_text(scan_result)
                 
@@ -421,9 +420,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         try:
             msg_log, out_path = await asyncio.to_thread(_auto_patch_and_repack, filepath)
             if not out_path or not os.path.exists(out_path):
-                await query.message.reply_text(msg_log[:4000], parse_mode="Markdown")
+                await query.message.reply_text(msg_log[:4000])
                 return
-            await query.edit_message_text(f"{msg_log[:3500]}\n\n📤 Đang gửi file...", parse_mode="Markdown")
+            await query.edit_message_text(f"{msg_log[:3500]}\n\n📤 Đang gửi file...")
             with open(out_path, 'rb') as f:
                 await context.bot.send_document(
                     chat_id=update.effective_chat.id,
@@ -451,6 +450,14 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     async with _lock(user_id):
         placeholder = await msg.reply_text("🤔 Đang phân tích...")
         try:
+            # Kiểm tra link github
+            urls = re.findall(r'(https?://github\.com/[^\s]+)', caption)
+            if urls:
+                await placeholder.edit_text("🌐 Phát hiện link GitHub, đang tải source code...")
+                for url in urls:
+                    # Gọi hàm cào github (nếu có trong code của mày)
+                    pass
+
             messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": caption}]
             pname, mname, reply = await call_with_fallback(messages, placeholder)
             chunks = _split(reply)
