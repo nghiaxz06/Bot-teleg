@@ -2,4 +2,4 @@ python-telegram-bot
 openai
 requests
 beautifulsoup4
-duckduckgo-search
+lief
