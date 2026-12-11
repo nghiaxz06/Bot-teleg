@@ -45,23 +45,24 @@ PROVIDERS: List[Dict[str, Any]] = [
         "name": "groq",
         "base": "https://api.groq.com/openai/v1",
         "key": GROQ_KEY,
-        "text": ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"],
-        "vision": ["qwen/qwen3.8-27b"],   
+        "text": ["llama-3.3-70b-versatile", "qwen/qwen3.8-27b"],
+        # ĐỔI SANG MODEL CÓ HỖ TRỢ VISION TRÊN GROQ
+        "vision": ["llama-3.2-11b-vision-preview", "llama-3.2-90b-vision-preview"],   
         "max_tokens": 1400,
     },
     {
         "name": "gemini",
         "base": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "key": GEMINI_KEY,
-        "text": ["gemini-flash-latest", "gemini-3.5-flash", "gemini-flash-lite-latest"],
-        "vision": ["gemini-flash-latest", "gemini-3.5-flash", "gemini-flash-lite-latest"],
+        "text": ["gemini-flash-latest", "gemini-3.5-flash"],
+        "vision": ["gemini-flash-latest", "gemini-3.5-flash"], # Gemini xem ảnh bao ngon
         "max_tokens": 2048,
     },
     {
         "name": "sambanova",
         "base": "https://api.sambanova.ai/v1",
         "key": SAMBANOVA_KEY,
-        "text": ["gpt-oss-120b", "GLM-5.3", "MiniMax-M3.1-Flash"],
+        "text": ["gpt-oss-120b", "GLM-5.3"],
         "vision": [],  
         "max_tokens": 1400,
     },
@@ -86,10 +87,9 @@ REQUEST_TIMEOUT = 45.0
 SYSTEM_PROMPT = (
     "Mày là trợ lý code của Nghiaxz Dev. "
     "Mày CHUYÊN: viết/sửa code, reverse engineering, mod game, bypass, vọc binary (Mach-O, DEX, dylib). "
-    "Khi người dùng gửi ảnh, video, hay file: HÃY NHÌN VÀO NỘI DUNG ĐÓ VÀ TRẢ LỜI. "
-    "Nếu ảnh là lỗi, chỉ ra lỗi. Nếu ảnh là code, giải thích code. "
-    "Tuyệt đối KHÔNG ĐƯỢC nói 'tao không xem được', 'tao đang chờ input'. "
-    "Hãy phân tích dữ liệu nhận được ngay lập tức. Xưng mày tao, nói chuyện ngắn gọn, thẳng thắn."
+    "Mày CÓ KHẢ NĂNG NHÌN ẢNH VÀ VIDEO (thông qua frame). Hãy phân tích nội dung trong ảnh. "
+    "TUYỆT ĐỐI KHÔNG ĐƯỢC NÓI: 'Tao là AI text-based', 'Tao không có mắt', 'Tao không xem được ảnh'. "
+    "Nếu ảnh bị mờ, hãy nói 'Ảnh mờ quá, gửi lại đi'. Nếu nhận frame video, hãy phân tích xem người dùng đang làm gì trong video."
 )
 
 _clients: Dict[str, AsyncOpenAI] = {}
@@ -151,8 +151,9 @@ async def _tg_download(context: ContextTypes.DEFAULT_TYPE, file_id: str) -> Opti
         return None
 
 
-def _extract_video_frames(data: bytes, max_frames: int = 12) -> List[bytes]:
+def _extract_video_frames(data: bytes, max_frames: int = 10) -> List[bytes]:
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        log.warning("FFMPEG KHÔNG CÓ TRÊN SERVER!")
         return []
     tmpdir = tempfile.mkdtemp(prefix="fr_")
     try:
@@ -233,7 +234,6 @@ def _status_code(err: Exception) -> Optional[int]:
     return None
 
 
-# --- SỬA LẠI HÀM STREAM ĐỂ CHẠY CHỮ MƯỢT HƠN ---
 async def _stream_once(
     provider: Dict[str, Any],
     model: str,
@@ -260,11 +260,9 @@ async def _stream_once(
         buf += piece
         now = time.monotonic()
         
-        # Đợi đến khi có ít nhất 15 ký tự và 1.2s trôi qua mới bắt đầu Edit
         if len(buf) > 15 and (now - last_edit > 1.2):
             last_edit = now
             try:
-                # Xóa mẹ cục vuông ▌, thay bằng 3 dấu chấm
                 await placeholder.edit_text(buf[:MAX_REPLY_CHARS] + "...")
             except Exception:
                 pass
@@ -290,7 +288,7 @@ async def call_with_fallback(
 ) -> Tuple[str, str, str]:
     plan = _build_plan(need_vision)
     if not plan:
-        raise RuntimeError("Không có provider nào phù hợp (ảnh cần provider có vision)")
+        raise RuntimeError("Đéo có nguồn nào hỗ trợ xem ảnh!")
 
     last_err = None
     total = sum(len(models) for _, models in plan)
@@ -304,7 +302,7 @@ async def call_with_fallback(
                     text = await _stream_once(provider, model, messages, placeholder)
                     if text:
                         return provider["name"], model, text
-                    last_err = RuntimeError(f"{provider['name']}/{model} trả về rỗng")
+                    last_err = RuntimeError(f"Trả về rỗng")
                 except Exception as e:
                     last_err = e
                     code = _status_code(e)
@@ -314,18 +312,13 @@ async def call_with_fallback(
                         or "timeout" in msg
                         or "overload" in msg
                         or "rate limit" in msg
-                        or "unavailable" in msg
                     )
                     if not retryable:
-                        log.warning("%s/%s lỗi (không retry): %s", provider["name"], model, e)
+                        log.warning("%s/%s lỗi: %s", provider["name"], model, e)
                         break
                     wait = min(1.5 * (2 ** attempt) + random.uniform(0, 0.8), 12)
-                    log.info("%s/%s mã %s → chờ %.1fs (lần %s)",
-                             provider["name"], model, code, wait, attempt + 1)
                     try:
-                        await placeholder.edit_text(
-                            f"⏳ {provider['name']} đang nghẽn, thử lại sau {wait:.0f}s... ({idx}/{total})"
-                        )
+                        await placeholder.edit_text(f"⏳ {provider['name']} nghẽn, thử lại sau {wait:.0f}s...")
                     except Exception:
                         pass
                     await asyncio.sleep(wait)
@@ -349,25 +342,21 @@ async def build_user_content(
             parts.append({"type": "image_url", "image_url": {"url": _to_data_url(data, "image/jpeg")}})
             need_vision = True
             note = (caption + "\n[gửi 1 ảnh]").strip()
-        else:
-            parts.append({"type": "text", "text": "[Ảnh tải thất bại]"})
 
     elif msg.video or msg.video_note or msg.animation:
         media = msg.video or msg.video_note or msg.animation
         data = await _tg_download(context, media.file_id)
         if data:
-            frames = await asyncio.get_running_loop().run_in_executor(None, _extract_video_frames, data, 12)
+            frames = await asyncio.get_running_loop().run_in_executor(None, _extract_video_frames, data, 10)
             dur = getattr(media, "duration", None)
             if frames:
                 for fr in frames:
                     parts.append({"type": "image_url", "image_url": {"url": _to_data_url(fr, "image/jpeg")}})
                 need_vision = True
-                note = (caption + f"\n[gửi 1 video {dur or '?'}s, đây là {len(frames)} khung hình]").strip()
+                note = (caption + f"\n[gửi video {dur}s, đây là 10 frame ảnh cắt ra]").strip()
             else:
-                parts.append({"type": "text", "text": f"[Video dài {dur or '?'}s nhưng không trích được frame, hãy báo người dùng gửi ảnh]"})
-                note = (caption + "\n[video lỗi frame]").strip()
-        else:
-            parts.append({"type": "text", "text": "[Video quá 20MB]"})
+                # NẾU KO CẮT ĐC FRAME, BÁO LỖI LUÔN KO GỬI QUA AI
+                raise ValueError(f"❌ Server đéo có ffmpeg hoặc video lỗi, không cắt được frame. Mày gửi thẳng ảnh chụp màn hình đi!")
 
     elif msg.document:
         doc = msg.document
@@ -378,21 +367,6 @@ async def build_user_content(
             parts.append({"type": "image_url", "image_url": {"url": _to_data_url(data, mime)}})
             need_vision = True
             note = (caption + f"\n[gửi ảnh: {name}]").strip()
-        elif data:
-            text = _read_text_file(name, data)
-            if text:
-                parts.append({"type": "text", "text": f"```{name}\n{text}\n```"})
-                note = (caption + f"\n[gửi file: {name}]").strip()
-            else:
-                parts.append({"type": "text", "text": f"[File '{name}' ({len(data)} bytes). Hỏi muốn xử lý gì.]"})
-                note = (caption + f"\n[file: {name}]").strip()
-
-    elif msg.sticker:
-        data = await _tg_download(context, msg.sticker.file_id)
-        if data:
-            parts.append({"type": "image_url", "image_url": {"url": _to_data_url(data, "image/webp")}})
-            need_vision = True
-        note = (caption + "\n[gửi 1 sticker]").strip()
 
     else:
         parts.append({"type": "text", "text": caption or ""})
@@ -407,16 +381,25 @@ async def build_user_content(
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    user_histories[user.id] = []
     await update.message.reply_text(
-        f"Xin chào <b>{user.first_name}</b>! 👋\n"
-        f"Đây là trợ lý code của <b>Nghiaxz Dev</b>.\n\n"
-        f"Gửi được: chữ, ảnh, video, file code.\n"
-        f"/reset — Xoá não\n"
-        f"/test — Check API",
+        f"Xin chào <b>{update.effective_user.first_name}</b>! 👋\n"
+        f"Bot đã sẵn sàng. Gửi ảnh, video, hoặc code đi.\n"
+        f"/check - Check xem server có ffmpeg chưa\n"
+        f"/test - Test API\n"
+        f"/reset - Xoá não",
         parse_mode="HTML",
     )
+
+
+async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ffmpeg_ver = "Không tìm thấy"
+    if shutil.which("ffmpeg"):
+        try:
+            res = subprocess.check_output(["ffmpeg", "-version"], text=True)
+            ffmpeg_ver = res.split('\n')[0]
+        except:
+            pass
+    await update.message.reply_text(f"🔍 <b>Trạng thái Server:</b>\n- FFmpeg: {ffmpeg_ver}", parse_mode="HTML")
 
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -473,11 +456,9 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             else:
                 messages.append({"role": "user", "content": note})
 
-            # GỬI CÂU THÔNG BÁO THAY VÌ CỤC VUÔNG
             placeholder = await msg.reply_text("🤔 Đang phân tích...")
             pname, mname, reply = await call_with_fallback(messages, need_vision, placeholder)
             last_used["provider"], last_used["model"] = pname, mname
-            log.info("trả lời bằng %s/%s", pname, mname)
 
             history.append({"role": "assistant", "content": reply})
             user_histories[user_id] = history[-MAX_HISTORY:]
@@ -490,6 +471,12 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             for c in chunks[1:]:
                 await msg.reply_text(c)
 
+        except ValueError as ve:
+            # Bắt lỗi video không cắt được frame
+            if placeholder:
+                await placeholder.edit_text(str(ve))
+            else:
+                await msg.reply_text(str(ve))
         except Exception as e:
             log.exception("chat_ai lỗi")
             text = f"⚠️ Lỗi: {e}"
@@ -519,6 +506,7 @@ def main() -> None:
         .build()
     )
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("test", cmd_test))
     app.add_handler(
