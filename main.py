@@ -12,7 +12,7 @@ import sys
 import requests
 import re
 import zipfile
-import sqlite3
+import lief
 from bs4 import BeautifulSoup
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -51,7 +51,7 @@ PROVIDERS: List[Dict[str, Any]] = [
         "key": GROQ_KEY,
         "text": ["llama-3.3-70b-versatile", "qwen/qwen3.8-27b"],
         "vision": ["llama-3.2-11b-vision-preview"],
-        "max_tokens": 3500, # Tăng max_tokens cho code dài
+        "max_tokens": 1500, # Giảm xuống để nó đéo nói dai
     },
     {
         "name": "gemini",
@@ -59,99 +59,47 @@ PROVIDERS: List[Dict[str, Any]] = [
         "key": GEMINI_KEY,
         "text": ["gemini-flash-latest"],
         "vision": ["gemini-flash-latest"],
-        "max_tokens": 3500,
+        "max_tokens": 1500,
     },
 ]
 
 PROVIDERS = [p for p in PROVIDERS if p.get("key")]
 
 MAX_TG_DOWNLOAD = 30 * 1024 * 1024
-MAX_HISTORY = 10
+MAX_HISTORY = 20
 MAX_REPLY_CHARS = 3800
 REQUEST_TIMEOUT = 60.0
 
-DATA_DIR = "/data"
-UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
-DB_PATH = os.path.join(DATA_DIR, "history.db")
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-
-# --- SKILL PROMPTS (BƠM KỸ NĂNG CHO AI) ---
-BASE_SYSTEM_PROMPT = (
+# --- ÉP AI PHẢI TRẢ LỜI NGẮN GỌN, KHÔNG GIẢNG ĐẠO ---
+SYSTEM_PROMPT = (
     "Mày là Chuyên gia Reverse Engineering (RE) iOS. Nhiệm vụ: hỗ trợ Nghiaxz Dev. "
-    "QUY TẮC: TRẢ LỜI NGẮN GỌN, đi thẳng vào vấn đề. Không giảng đạo. Xưng mày tao."
+    "QUY TẮC SỐNG CÒN: "
+    "1. TRẢ LỜI CỰC KỲ NGẮN GỌN. Đi thẳng vào vấn đề, tối đa 3-4 câu. "
+    "2. TUYỆT ĐỐI KHÔNG giảng giải lý thuyết, không viết code mẫu Swift/JSON dài dòng nếu không được yêu cầu. "
+    "3. Khi nhận được code/dữ liệu từ người dùng, chỉ cần báo cáo kết quả tóm tắt (VD: 'Repo này chứa dữ liệu tỉnh thành, không có key' hoặc 'Đã đọc xong file, đây là lỗ hổng...'). "
+    "4. KHÔNG BAO GIỜ nói 'Tôi là AI', 'Tôi có thể hướng dẫn bạn'. Chỉ đưa ra kết quả. Xưng mày tao."
 )
 
-SKILL_PROMPTS = {
-    "frida": "\nKỸ NĂNG: Viết script Frida (JavaScript) để hook hàm, bypass jailbreak, bypass SSL pinning, hoặc dump key. Hãy đưa ra script hoàn chỉnh.",
-    "theos": "\nKỸ NĂNG: Viết code Theos (Logos - Objective-C) để tạo Tweak .dylib mod game/app. Hãy đưa ra file Tweak.xm hoàn chỉnh.",
-    "lief": "\nKỸ NĂNG: Dùng Python LIEF để patch binary, tìm offset, hook hàm ARM64.",
-    "exploit": "\nKỸ NĂNG: Phân tích lỗ hổng bảo mật, tìm cách bypass anti-cheat, anti-debug."
-}
-
 _clients: Dict[str, AsyncOpenAI] = {}
+user_histories: dict = {}
 user_locks: dict = {}
-user_skills: dict = {}
-
-# ─────────────────────────── DATABASE & LOGIC (GIỮ NGUYÊN) ───────────────────────────
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS chat_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            role TEXT,
-            content TEXT,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
-    conn.commit()
-    conn.close()
-
-def save_message(user_id: int, role: str, content: str):
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("INSERT INTO chat_history (user_id, role, content) VALUES (?, ?, ?)", (user_id, role, content))
-        conn.commit()
-        conn.close()
-    except: pass
-
-def get_history(user_id: int, limit: int = MAX_HISTORY) -> List[Dict[str, str]]:
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute('''
-            SELECT role, content FROM (
-                SELECT role, content, timestamp FROM chat_history 
-                WHERE user_id = ? ORDER BY id DESC LIMIT ?
-            ) ORDER BY timestamp ASC
-        ''', (user_id, limit))
-        rows = cursor.fetchall()
-        conn.close()
-        return [{"role": row[0], "content": row[1]} for row in rows]
-    except: return []
-
-def clear_history_db(user_id: int):
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM chat_history WHERE user_id = ?", (user_id,))
-        conn.commit()
-        conn.close()
-    except: pass
+user_files: dict = {}
 
 def _client(p: Dict[str, Any]) -> AsyncOpenAI:
     if p["name"] not in _clients:
-        _clients[p["name"]] = AsyncOpenAI(api_key=p["key"], base_url=p["base"], timeout=REQUEST_TIMEOUT, max_retries=0)
+        _clients[p["name"]] = AsyncOpenAI(
+            api_key=p["key"], base_url=p["base"], timeout=REQUEST_TIMEOUT, max_retries=0,
+        )
     return _clients[p["name"]]
 
 def _lock(user_id: int) -> asyncio.Lock:
-    if user_id not in user_locks: user_locks[user_id] = asyncio.Lock()
+    if user_id not in user_locks:
+        user_locks[user_id] = asyncio.Lock()
     return user_locks[user_id]
 
 def _split(text: str, size: int = MAX_REPLY_CHARS) -> List[str]:
-    if len(text) <= size: return [text]
+    if len(text) <= size:
+        return [text]
     parts, buf = [], ""
     for line in text.split("\n"):
         if len(buf) + len(line) + 1 > size:
@@ -176,8 +124,8 @@ async def _stream_once(provider: Dict[str, Any], model: str, messages: list, pla
     last_edit = 0.0
     client = _client(provider)
     stream = await client.chat.completions.create(
-        model=model, messages=messages, stream=True, temperature=0.2,
-        max_tokens=provider.get("max_tokens", 3500),
+        model=model, messages=messages, stream=True, temperature=0.1, # Hạ temp để bớt ảo giác
+        max_tokens=provider.get("max_tokens", 1500),
     )
     async for chunk in stream:
         if not getattr(chunk, "choices", None): continue
@@ -188,7 +136,7 @@ async def _stream_once(provider: Dict[str, Any], model: str, messages: list, pla
         if len(buf) > 15 and (now - last_edit > 1.2):
             last_edit = now
             try: await placeholder.edit_text(buf[:MAX_REPLY_CHARS] + "...")
-            except: pass
+            except Exception: pass
     return buf.strip()
 
 async def call_with_fallback(messages: list, placeholder) -> Tuple[str, str, str]:
@@ -201,106 +149,63 @@ async def call_with_fallback(messages: list, placeholder) -> Tuple[str, str, str
                     if text: return provider["name"], model, text
                 except Exception as e:
                     last_err = e
-                    if _status_code(e) not in (402, 429, 500, 502, 503, 504) and "timeout" not in str(e).lower(): break
+                    if _status_code(e) not in (402, 429, 500, 502, 503, 504) and "timeout" not in str(e).lower():
+                        break
                     await asyncio.sleep(min(1.5 * (2 ** attempt), 8))
     raise last_err or RuntimeError("Không provider nào trả lời được")
+
+# ─────────────────────────── GITHUB REPO FETCHER ───────────────────────────
+
+def _fetch_github_repo(repo_url: str) -> str:
+    try:
+        match = re.search(r'github\.com/([^/]+)/([^/]+)', repo_url)
+        if not match: return "URL GitHub không hợp lệ."
+        owner, repo = match.groups()
+        repo = repo.replace(".git", "")
+
+        api_url = f"https://api.github.com/repos/{owner}/{repo}"
+        res = requests.get(api_url, timeout=10)
+        if res.status_code != 200:
+            return f"Lỗi truy cập repo: {res.status_code}."
+        
+        default_branch = res.json().get("default_branch", "main")
+        tree_url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{default_branch}?recursive=1"
+        tree_res = requests.get(tree_url, timeout=10)
+        if tree_res.status_code != 200:
+            return f"Lỗi lấy cấu trúc thư mục: {tree_res.status_code}"
+
+        tree = tree_res.json().get("tree", [])
+        valid_exts = (".py", ".js", ".ts", ".go", ".rs", ".c", ".cpp", ".h", ".md", ".json", ".yml", ".yaml", ".txt", ".swift")
+        files_to_fetch = [f for f in tree if f["type"] == "blob" and f["path"].endswith(valid_exts) and f.get("size", 0) < 20000]
+        
+        if not files_to_fetch:
+            return "Repo này không có file code text nào."
+
+        files_to_fetch.sort(key=lambda x: (0 if "readme" in x["path"].lower() else 1, len(x["path"])))
+        files_to_fetch = files_to_fetch[:5] # Chỉ lấy 5 file để AI đỡ bị ngộp
+
+        repo_content = f"📦 **Repo: {owner}/{repo}**\n\n"
+        for f in files_to_fetch:
+            raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{default_branch}/{f['path']}"
+            file_res = requests.get(raw_url, timeout=10)
+            if file_res.status_code == 200:
+                repo_content += f"--- File: {f['path']} ---\n{file_res.text}\n\n"
+                
+        return repo_content[:20000] # Giới hạn độ dài data nạp vào
+
+    except Exception as e:
+        return f"Lỗi khi cào Repo: {e}"
+
 
 # ─────────────────────────── HANDLERS ───────────────────────────
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Xin chào <b>{update.effective_user.first_name}</b>! 👋\n"
-        f"Gõ /skills để chọn vũ khí (Frida, Theos, LIEF).\n"
-        f"/reset - Xoá não",
+        f"Gửi link GitHub, tao sẽ tự động cào code về học (ngắn gọn).\n"
+        f"Gửi file .ipa để tao mổ xẻ, quét key.",
         parse_mode="HTML",
     )
-
-async def cmd_skills(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    keyboard = [
-        [InlineKeyboardButton("🪝 Viết Frida Script (Hook/Bypass)", callback_data="skill_frida")],
-        [InlineKeyboardButton("⚙️ Viết Theos Tweak (.dylib)", callback_data="skill_theos")],
-        [InlineKeyboardButton("🔧 Dùng LIEF Patch Binary", callback_data="skill_lief")],
-        [InlineKeyboardButton("🛡️ Bypass Anti-Cheat / Jailbreak", callback_data="skill_exploit")],
-        [InlineKeyboardButton("❌ Tắt Kỹ Năng (Chat Thường)", callback_data="skill_none")]
-    ]
-    await update.message.reply_text(
-        "🔫 <b>CHỌN KỸ NĂNG CHO BOT:</b>\nSau khi chọn, hãy gửi file/yêu cầu, bot sẽ dùng kỹ năng đó để xử lý.",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode="HTML"
-    )
-
-async def skill_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
-    user_id = update.effective_user.id
-    data = query.data
-    
-    if data == "skill_none":
-        user_skills.pop(user_id, None)
-        await query.edit_message_text("✅ Đã tắt kỹ năng đặc biệt. Bot đã trở về chế độ chat thường.")
-        return
-        
-    skill_name = data.replace("skill_", "")
-    user_skills[user_id] = skill_name
-    await query.edit_message_text(f"✅ Đã nạp kỹ năng: <b>{skill_name.upper()}</b>.\nHãy gửi yêu cầu hoặc file IPA của mày!", parse_mode="HTML")
-
-
-async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    clear_history_db(update.effective_user.id)
-    user_skills.pop(update.effective_user.id, None)
-    await update.message.reply_text("🗑️ Đã xoá sạch lịch sử và kỹ năng. Bắt đầu lại!")
-
-async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    msg = update.message
-    doc = msg.document
-    if not doc: return
-
-    name = doc.file_name or "file"
-    user_id = update.effective_user.id
-
-    if not name.endswith((".ipa", ".apk", ".zip", ".dylib", ".m", ".mm", ".swift")):
-        await msg.reply_text("⚠️ Chỉ hỗ trợ file .ipa, .apk, .zip, .dylib, hoặc code iOS.")
-        return
-
-    msg_wait = await msg.reply_text(f"⏳ Đang tải file `{name}` lên server (Lưu vào Volume)...")
-    
-    try:
-        f = await context.bot.get_file(doc.file_id)
-        if f.file_size > MAX_TG_DOWNLOAD:
-            await msg_wait.edit_text("❌ File quá lớn (giới hạn 30MB).")
-            return
-            
-        filepath = os.path.join(UPLOAD_DIR, name)
-        
-        buf = io.BytesIO()
-        await f.download_to_memory(buf)
-        with open(filepath, "wb") as file_out:
-            file_out.write(buf.getvalue())
-            
-        await msg_wait.edit_text(
-            f"✅ Đã nhận file: <code>{name}</code>\n"
-            f"Lưu tại: <code>{filepath}</code>\n\n"
-            f"Gõ lệnh `/run unzip {filepath} -d /data/extract` để giải nén hoặc chat để phân tích!",
-            parse_mode="HTML"
-        )
-        
-    except Exception as e:
-        await msg_wait.edit_text(f"❌ Lỗi tải file: {e}")
-
-async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not context.args:
-        await update.message.reply_text("Cú pháp: /run <lệnh_bash>")
-        return
-    cmd = " ".join(context.args)
-    msg = await update.message.reply_text(f"⚙️ Đang chạy:\n`{cmd}`", parse_mode="Markdown")
-    try:
-        res = await asyncio.to_thread(subprocess.run, cmd, shell=True, capture_output=True, text=True, timeout=60)
-        out = (res.stdout.strip() + "\n" + res.stderr.strip()).strip()
-        if not out: out = "✅ Lệnh chạy xong."
-        chunks = _split(out)
-        await msg.edit_text(f"**[OUTPUT]**\n```\n{chunks[0]}\n```", parse_mode="Markdown")
-    except Exception as e:
-        await msg.edit_text(f"❌ Lỗi: {e}")
 
 async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
@@ -309,59 +214,51 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     caption = msg.text.strip()
 
     async with _lock(user_id):
-        placeholder = await msg.reply_text("🤔 Đang xử lý...")
+        placeholder = await msg.reply_text("🤔 Đang phân tích...")
         try:
-            # LẤY KỸ NĂNG ĐANG BẬT
-            active_skill = user_skills.get(user_id, None)
-            final_prompt = BASE_SYSTEM_PROMPT
-            if active_skill and active_skill in SKILL_PROMPTS:
-                final_prompt += SKILL_PROMPTS[active_skill]
+            urls = re.findall(r'(https?://github\.com/[^\s]+)', caption)
+            if urls:
+                await placeholder.edit_text("🌐 Đang cào dữ liệu Repo...")
+                for url in urls:
+                    repo_data = await asyncio.to_thread(_fetch_github_repo, url)
+                    # Gộp thẳng data vào prompt, ép AI phải đọc
+                    caption = f"Dữ liệu Repo:\n{repo_data}\n\nYêu cầu của tao: {caption}"
 
-            history = get_history(user_id, MAX_HISTORY)
-            history.append({"role": "user", "content": caption})
-            
-            messages = [{"role": "system", "content": final_prompt}] + history
-            
+            messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": caption}]
             pname, mname, reply = await call_with_fallback(messages, placeholder)
             
-            save_message(user_id, "user", caption)
-            save_message(user_id, "assistant", reply)
-
             chunks = _split(reply)
             try:
                 await placeholder.edit_text(chunks[0], parse_mode="Markdown")
-            except:
+            except Exception:
                 await placeholder.edit_text(chunks[0])
                 
             for c in chunks[1:]:
-                try: await msg.reply_text(c, parse_mode="Markdown")
-                except: await msg.reply_text(c)
+                try:
+                    await msg.reply_text(c, parse_mode="Markdown")
+                except Exception:
+                    await msg.reply_text(c)
                     
         except Exception as e:
             await placeholder.edit_text(f"⚠️ Lỗi: {e}")
 
+
 def main() -> None:
     if not BOT_TOKEN: raise SystemExit("Thiếu BOT_TOKEN")
     
-    init_db()
-
     app = (
         Application.builder()
         .token(BOT_TOKEN)
         .connect_timeout(15)
         .read_timeout(60)
         .write_timeout(60)
+        .pool_timeout(10)
         .build()
     )
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("skills", cmd_skills))
-    app.add_handler(CommandHandler("reset", reset))
-    app.add_handler(CommandHandler("run", cmd_run))
-    app.add_handler(CallbackQueryHandler(skill_button, pattern="^skill_"))
-    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat_ai))
     
-    log.info("Bot Nghiaxz Dev Multi-Skill đang chạy...")
+    log.info("Bot Nghiaxz Dev Repo Learner đang chạy...")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 if __name__ == "__main__":
