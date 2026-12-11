@@ -4,14 +4,15 @@ from openai import AsyncOpenAI
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
-# Lấy key bảo mật từ Railway Variables
+# --- LẤY KEY TỪ RAILWAY VARIABLES ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 AI_KEY = os.getenv("AI_KEY")
 
-# Cấu hình Groq với model Llama 3
+# --- CẤU HÌNH GROQ API ---
 AI_URL = "https://api.groq.com/openai/v1" 
-MODEL = "llama3-8b-8192"
+MODEL = "llama3-8b-8192" 
 
+# Khởi tạo AI Client
 ai_client = AsyncOpenAI(api_key=AI_KEY, base_url=AI_URL)
 user_histories = {}
 
@@ -36,6 +37,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     history = user_histories[user_id]
     history.append({"role": "user", "content": user_message})
     
+    # Giới hạn bộ nhớ 10 câu để đỡ tốn token
     if len(history) > 10: 
         history = history[-10:]
 
@@ -54,11 +56,13 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(bot_reply, parse_mode="Markdown")
         
     except Exception as e:
+        # Nếu có lỗi, bot sẽ in thẳng lỗi ra Telegram để mày biết đường sửa
         await update.message.reply_text(f"⚠️ Lỗi API: {str(e)}")
 
 def main() -> None:
+    # Kiểm tra xem đã nhét key vào Variables chưa
     if not BOT_TOKEN or not AI_KEY:
-        print("LỖI: Thiếu BOT_TOKEN hoặc AI_KEY trong Variables!")
+        print("LỖI: Mày chưa nhét BOT_TOKEN hoặc AI_KEY vào Variables trên Railway!")
         return
 
     app = Application.builder().token(BOT_TOKEN).build()
