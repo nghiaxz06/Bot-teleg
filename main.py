@@ -372,6 +372,79 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception as e:
             await placeholder.edit_text(f"⚠️ Lỗi: {e}")
 
+# ─────────────────────── ADMINISTRATIVE DIVISIONS (lưu ở volume) ───────────────────────
+
+DIV_DIR = os.path.join(DATA_DIR, "admin_divisions")
+DIV_REPO = "kamikazechaser/administrative-divisions-db"
+
+def _sync_divisions(force: bool = False) -> int:
+    """Tải api/*.json của repo về DIV_DIR. Trả về số file đã lưu."""
+    os.makedirs(DIV_DIR, exist_ok=True)
+    if not force and any(f.endswith(".json") for f in os.listdir(DIV_DIR)):
+        return 0
+    tree = requests.get(
+        f"https://api.github.com/repos/{DIV_REPO}/git/trees/master?recursive=1", timeout=20
+    ).json().get("tree", [])
+    saved = 0
+    for f in tree:
+        p = f["path"]
+        if f["type"] != "blob" or not p.startswith("api/") or not p.endswith(".json"):
+            continue
+        r = requests.get(f"https://raw.githubusercontent.com/{DIV_REPO}/master/{p}", timeout=20)
+        if r.status_code == 200:
+            with open(os.path.join(DIV_DIR, os.path.basename(p)), "wb") as fh:
+                fh.write(r.content)
+            saved += 1
+    return saved
+
+def _load_division(code: str) -> Optional[list]:
+    code = code.upper()
+    if not re.fullmatch(r"[A-Z]{2}", code):
+        return None
+    path = os.path.join(DIV_DIR, f"{code}.json")
+    if not os.path.isfile(path):
+        return None
+    import json
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+async def learn_divisions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    m = await update.message.reply_text("Đang tải dữ liệu đơn vị hành chính...")
+    try:
+        n = await asyncio.to_thread(_sync_divisions, True)
+        await m.edit_text(f"Đã học và lưu {n} quốc gia vào {DIV_DIR}.")
+    except Exception as e:
+        await m.edit_text(f"⚠️ Lỗi: {e}")
+
+async def divisions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Dùng: /div <mã quốc gia 2 chữ> [từ khóa]. VD: /div VN, /div KE nai")
+        return
+    try:
+        await asyncio.to_thread(_sync_divisions)
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ Lỗi tải dữ liệu: {e}")
+        return
+    items = _load_division(context.args[0])
+    if items is None:
+        await update.message.reply_text("Không có dữ liệu cho mã này.")
+        return
+    kw = " ".join(context.args[1:]).lower()
+    if kw:
+        items = [i for i in items if kw in str(i).lower()]
+    text = f"{context.args[0].upper()}: {len(items)} đơn vị\n" + "\n".join(map(str, items))
+    for c in _split(text):
+        await update.message.reply_text(c)
+
+async def _post_init(app: Application) -> None:
+    async def _bg():
+        try:
+            n = await asyncio.to_thread(_sync_divisions)
+            if n: log.info("Đã lưu %d file đơn vị hành chính vào %s", n, DIV_DIR)
+        except Exception as e:
+            log.warning("Không tải được dữ liệu hành chính: %s", e)
+    asyncio.create_task(_bg())
+
 
 def main() -> None:
     if not BOT_TOKEN: raise SystemExit("Thiếu BOT_TOKEN")
@@ -385,9 +458,12 @@ def main() -> None:
         .read_timeout(60)
         .write_timeout(60)
         .pool_timeout(10)
+        .post_init(_post_init)
         .build()
     )
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("learn_divisions", learn_divisions))
+    app.add_handler(CommandHandler("div", divisions))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("run", cmd_run))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
