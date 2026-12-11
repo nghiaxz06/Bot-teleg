@@ -12,6 +12,7 @@ import sys
 import requests
 import re
 import zipfile
+import sqlite3
 import lief
 from bs4 import BeautifulSoup
 from typing import Any, Dict, List, Optional, Tuple
@@ -51,7 +52,7 @@ PROVIDERS: List[Dict[str, Any]] = [
         "key": GROQ_KEY,
         "text": ["llama-3.3-70b-versatile", "qwen/qwen3.8-27b"],
         "vision": ["llama-3.2-11b-vision-preview"],
-        "max_tokens": 1500, # Giảm xuống để nó đéo nói dai
+        "max_tokens": 1500,
     },
     {
         "name": "gemini",
@@ -66,24 +67,89 @@ PROVIDERS: List[Dict[str, Any]] = [
 PROVIDERS = [p for p in PROVIDERS if p.get("key")]
 
 MAX_TG_DOWNLOAD = 30 * 1024 * 1024
-MAX_HISTORY = 20
+MAX_HISTORY = 10
 MAX_REPLY_CHARS = 3800
 REQUEST_TIMEOUT = 60.0
 
-# --- ÉP AI PHẢI TRẢ LỜI NGẮN GỌN, KHÔNG GIẢNG ĐẠO ---
+# --- CẤU HÌNH DB ---
+# Nếu mày tạo Volume trên Railway mount vào /app/data thì DB sẽ nằm ở đây
+DB_DIR = "data"
+if not os.path.exists(DB_DIR):
+    os.makedirs(DB_DIR)
+DB_PATH = os.path.join(DB_DIR, "history.db")
+
 SYSTEM_PROMPT = (
     "Mày là Chuyên gia Reverse Engineering (RE) iOS. Nhiệm vụ: hỗ trợ Nghiaxz Dev. "
-    "QUY TẮC SỐNG CÒN: "
-    "1. TRẢ LỜI CỰC KỲ NGẮN GỌN. Đi thẳng vào vấn đề, tối đa 3-4 câu. "
-    "2. TUYỆT ĐỐI KHÔNG giảng giải lý thuyết, không viết code mẫu Swift/JSON dài dòng nếu không được yêu cầu. "
-    "3. Khi nhận được code/dữ liệu từ người dùng, chỉ cần báo cáo kết quả tóm tắt (VD: 'Repo này chứa dữ liệu tỉnh thành, không có key' hoặc 'Đã đọc xong file, đây là lỗ hổng...'). "
-    "4. KHÔNG BAO GIỜ nói 'Tôi là AI', 'Tôi có thể hướng dẫn bạn'. Chỉ đưa ra kết quả. Xưng mày tao."
+    "QUY TẮC: "
+    "1. TRẢ LỜI NGẮN GỌN, đi thẳng vào vấn đề. Không giảng đạo, không lải nhải lý thuyết dài dòng. "
+    "2. Nếu người dùng hỏi 'học chưa', 'hiểu chưa', 'đọc được không', hãy trả lời thẳng thắn (VD: 'Rồi, tao đọc xong rồi. Repo này chứa data tỉnh thành, không có key'). "
+    "3. KHÔNG BAO GIỜ nói 'Tôi là AI', 'Tôi có thể hướng dẫn bạn'. Xưng mày tao. "
+    "4. Đi thẳng vào bản chất kỹ thuật."
 )
 
 _clients: Dict[str, AsyncOpenAI] = {}
-user_histories: dict = {}
 user_locks: dict = {}
 user_files: dict = {}
+
+# ─────────────────────────── DATABASE MANAGER ───────────────────────────
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS chat_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            role TEXT,
+            content TEXT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+def save_message(user_id: int, role: str, content: str):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO chat_history (user_id, role, content) VALUES (?, ?, ?)",
+            (user_id, role, content)
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        log.error(f"Lỗi lưu DB: {e}")
+
+def get_history(user_id: int, limit: int = MAX_HISTORY) -> List[Dict[str, str]]:
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        # Lấy limit tin nhắn gần nhất (dùng subquery để lấy đúng thứ tự cũ -> mới)
+        cursor.execute('''
+            SELECT role, content FROM (
+                SELECT role, content, timestamp FROM chat_history 
+                WHERE user_id = ? ORDER BY id DESC LIMIT ?
+            ) ORDER BY timestamp ASC
+        ''', (user_id, limit))
+        rows = cursor.fetchall()
+        conn.close()
+        return [{"role": row[0], "content": row[1]} for row in rows]
+    except Exception as e:
+        log.error(f"Lỗi đọc DB: {e}")
+        return []
+
+def clear_history_db(user_id: int):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM chat_history WHERE user_id = ?", (user_id,))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        log.error(f"Lỗi xóa DB: {e}")
+
+# ─────────────────────────── LOGIC GỌI AI ───────────────────────────
 
 def _client(p: Dict[str, Any]) -> AsyncOpenAI:
     if p["name"] not in _clients:
@@ -124,7 +190,7 @@ async def _stream_once(provider: Dict[str, Any], model: str, messages: list, pla
     last_edit = 0.0
     client = _client(provider)
     stream = await client.chat.completions.create(
-        model=model, messages=messages, stream=True, temperature=0.1, # Hạ temp để bớt ảo giác
+        model=model, messages=messages, stream=True, temperature=0.1,
         max_tokens=provider.get("max_tokens", 1500),
     )
     async for chunk in stream:
@@ -182,7 +248,7 @@ def _fetch_github_repo(repo_url: str) -> str:
             return "Repo này không có file code text nào."
 
         files_to_fetch.sort(key=lambda x: (0 if "readme" in x["path"].lower() else 1, len(x["path"])))
-        files_to_fetch = files_to_fetch[:5] # Chỉ lấy 5 file để AI đỡ bị ngộp
+        files_to_fetch = files_to_fetch[:5]
 
         repo_content = f"📦 **Repo: {owner}/{repo}**\n\n"
         for f in files_to_fetch:
@@ -191,21 +257,25 @@ def _fetch_github_repo(repo_url: str) -> str:
             if file_res.status_code == 200:
                 repo_content += f"--- File: {f['path']} ---\n{file_res.text}\n\n"
                 
-        return repo_content[:20000] # Giới hạn độ dài data nạp vào
+        return repo_content[:20000]
 
     except Exception as e:
         return f"Lỗi khi cào Repo: {e}"
-
 
 # ─────────────────────────── HANDLERS ───────────────────────────
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Xin chào <b>{update.effective_user.first_name}</b>! 👋\n"
-        f"Gửi link GitHub, tao sẽ tự động cào code về học (ngắn gọn).\n"
-        f"Gửi file .ipa để tao mổ xẻ, quét key.",
+        f"Tao đã kết nối Database. Trí nhớ của tao giờ là vĩnh cửu.\n"
+        f"/reset - Xoá sạch trí nhớ trong DB",
         parse_mode="HTML",
     )
+
+async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    clear_history_db(user_id)
+    await update.message.reply_text("🗑️ Đã xoá sạch lịch sử trong Database. Bắt đầu lại từ đầu!")
 
 async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
@@ -214,19 +284,29 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     caption = msg.text.strip()
 
     async with _lock(user_id):
-        placeholder = await msg.reply_text("🤔 Đang phân tích...")
+        placeholder = await msg.reply_text("🤔 Đang xử lý...")
         try:
             urls = re.findall(r'(https?://github\.com/[^\s]+)', caption)
             if urls:
                 await placeholder.edit_text("🌐 Đang cào dữ liệu Repo...")
                 for url in urls:
                     repo_data = await asyncio.to_thread(_fetch_github_repo, url)
-                    # Gộp thẳng data vào prompt, ép AI phải đọc
                     caption = f"Dữ liệu Repo:\n{repo_data}\n\nYêu cầu của tao: {caption}"
 
-            messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": caption}]
+            # LẤY LỊCH SỬ TỪ DATABASE
+            history = get_history(user_id, MAX_HISTORY)
+            
+            # Thêm câu hỏi hiện tại
+            history.append({"role": "user", "content": caption})
+            
+            messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
+            
             pname, mname, reply = await call_with_fallback(messages, placeholder)
             
+            # LƯU CẢ CÂU HỎI VÀ CÂU TRẢ LỜI VÀO DATABASE
+            save_message(user_id, "user", caption)
+            save_message(user_id, "assistant", reply)
+
             chunks = _split(reply)
             try:
                 await placeholder.edit_text(chunks[0], parse_mode="Markdown")
@@ -242,10 +322,12 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception as e:
             await placeholder.edit_text(f"⚠️ Lỗi: {e}")
 
-
 def main() -> None:
     if not BOT_TOKEN: raise SystemExit("Thiếu BOT_TOKEN")
     
+    # Khởi tạo bảng Database
+    init_db()
+
     app = (
         Application.builder()
         .token(BOT_TOKEN)
@@ -256,9 +338,10 @@ def main() -> None:
         .build()
     )
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("reset", reset))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat_ai))
     
-    log.info("Bot Nghiaxz Dev Repo Learner đang chạy...")
+    log.info("Bot Nghiaxz Dev DB Version đang chạy...")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 if __name__ == "__main__":
