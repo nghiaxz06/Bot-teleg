@@ -4,13 +4,13 @@ from openai import AsyncOpenAI
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
-# --- LẤY KEY TỪ RAILWAY VARIABLES ---
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-AI_KEY = os.getenv("AI_KEY")
+# Đã nhét thẳng Key vào đây để đéo bao giờ bị lỗi môi trường
+BOT_TOKEN = "8927851164:AAHesbpI7l35bQK3lipsXGchSM1ZZPHcYxQ"
+AI_KEY = "sk-orca-UzqzH1wHTWtVefD3OpYa54IHmUaymA8NNFrj0U19U8a"
 
-# --- CẤU HÌNH GROQ API ---
-AI_URL = "https://api.groq.com/openai/v1" 
-MODEL = "llama3-8b-8192" 
+# Cấu hình OrcaRouter
+AI_URL = "https://api.orcarouter.ai/v1" 
+MODEL = "deepseek/deepseek-v4-flash-free" 
 
 # Khởi tạo AI Client
 ai_client = AsyncOpenAI(api_key=AI_KEY, base_url=AI_URL)
@@ -37,7 +37,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     history = user_histories[user_id]
     history.append({"role": "user", "content": user_message})
     
-    # Giới hạn bộ nhớ 10 câu để đỡ tốn token
+    # Giới hạn bộ nhớ để đỡ tốn token của model free
     if len(history) > 10: 
         history = history[-10:]
 
@@ -53,18 +53,17 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         history.append({"role": "assistant", "content": bot_reply})
         user_histories[user_id] = history
         
-        await update.message.reply_text(bot_reply, parse_mode="Markdown")
+        # Gửi kết quả, nếu lỗi Markdown thì tự động fallback
+        try:
+            await update.message.reply_text(bot_reply, parse_mode="Markdown")
+        except Exception:
+            await update.message.reply_text(bot_reply)
         
     except Exception as e:
-        # Nếu có lỗi, bot sẽ in thẳng lỗi ra Telegram để mày biết đường sửa
+        # In thẳng lỗi ra Telegram nếu có biến
         await update.message.reply_text(f"⚠️ Lỗi API: {str(e)}")
 
 def main() -> None:
-    # Kiểm tra xem đã nhét key vào Variables chưa
-    if not BOT_TOKEN or not AI_KEY:
-        print("LỖI: Mày chưa nhét BOT_TOKEN hoặc AI_KEY vào Variables trên Railway!")
-        return
-
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat_ai))
