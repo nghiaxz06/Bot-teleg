@@ -6,7 +6,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, ContextTyp
 
 # Đã nhét thẳng Key vào đây để đéo bao giờ bị lỗi môi trường
 BOT_TOKEN = "8927851164:AAHesbpI7l35bQK3lipsXGchSM1ZZPHcYxQ"
-AI_KEY = "sk-orca-UzqzH1wHTWtVefD3OpYa54IHmUaymA8NNFrj0U19U8a"
+AI_KEY = os.getenv("AI_KEY")
 
 # Cấu hình OrcaRouter
 AI_URL = "https://api.orcarouter.ai/v1" 
