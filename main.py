@@ -350,7 +350,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             history = get_history(user_id, MAX_HISTORY)
             history.append({"role": "user", "content": caption})
             
-            messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
+            messages = [{"role": "system", "content": SYSTEM_PROMPT + _skills_prompt()}] + history
             
             pname, mname, reply = await call_with_fallback(messages, placeholder)
             
@@ -436,6 +436,80 @@ async def divisions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     for c in _split(text):
         await update.message.reply_text(c)
 
+# ─────────────────────── SKILLS TỪ PYPI (lưu ở volume) ───────────────────────
+
+SKILL_DIR = os.path.join(DATA_DIR, "skills")
+DEFAULT_SKILLS = ["watch-skill"]
+
+def _sync_skill(name: str, force: bool = False) -> str:
+    """Tải metadata + README của gói PyPI về SKILL_DIR/<name>/. Trả về summary."""
+    import json
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        raise ValueError("Tên gói không hợp lệ")
+    d = os.path.join(SKILL_DIR, name.lower())
+    info_path = os.path.join(d, "info.json")
+    if not force and os.path.isfile(info_path):
+        with open(info_path, encoding="utf-8") as fh:
+            return json.load(fh).get("summary", "")
+    r = requests.get(f"https://pypi.org/pypi/{name}/json", timeout=20)
+    if r.status_code != 200:
+        raise RuntimeError(f"PyPI trả về {r.status_code} cho {name}")
+    info = r.json()["info"]
+    os.makedirs(d, exist_ok=True)
+    meta = {k: info.get(k) for k in ("name", "version", "summary", "home_page", "project_urls", "requires_python", "provides_extra")}
+    with open(info_path, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, ensure_ascii=False, indent=2)
+    with open(os.path.join(d, "README.md"), "w", encoding="utf-8") as fh:
+        fh.write(info.get("description") or "")
+    return meta["summary"] or ""
+
+def _skills_prompt() -> str:
+    """Tóm tắt các skill đã học để nhét vào system prompt."""
+    import json
+    if not os.path.isdir(SKILL_DIR):
+        return ""
+    lines = []
+    for n in sorted(os.listdir(SKILL_DIR)):
+        p = os.path.join(SKILL_DIR, n, "info.json")
+        if os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    m = json.load(fh)
+                lines.append(f"- {m.get('name')} {m.get('version')}: {m.get('summary')}")
+            except Exception:
+                pass
+    if not lines:
+        return ""
+    return "\nSKILL ĐÃ HỌC (chi tiết người dùng xem bằng /skill <tên>):\n" + "\n".join(lines)
+
+async def learn_skill(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    arg = context.args[0] if context.args else DEFAULT_SKILLS[0]
+    m = re.search(r"pypi\.org/project/([^/\s]+)", arg)
+    name = m.group(1) if m else arg
+    msg = await update.message.reply_text(f"Đang học {name}...")
+    try:
+        summary = await asyncio.to_thread(_sync_skill, name, True)
+        await msg.edit_text(f"Đã học và lưu {name} vào {SKILL_DIR}.\n{summary}")
+    except Exception as e:
+        await msg.edit_text(f"⚠️ Lỗi: {e}")
+
+async def show_skill(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not os.path.isdir(SKILL_DIR) or not os.listdir(SKILL_DIR):
+        await update.message.reply_text("Chưa học skill nào. Dùng /learn_skill <tên gói PyPI>.")
+        return
+    if not context.args:
+        await update.message.reply_text("Skill đã học:\n" + "\n".join(sorted(os.listdir(SKILL_DIR))))
+        return
+    p = os.path.join(SKILL_DIR, context.args[0].lower(), "README.md")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", context.args[0]) or not os.path.isfile(p):
+        await update.message.reply_text("Chưa học skill này.")
+        return
+    with open(p, encoding="utf-8") as fh:
+        text = fh.read()
+    for c in _split(text[:7600]):
+        await update.message.reply_text(c)
+
+
 async def _post_init(app: Application) -> None:
     async def _bg():
         try:
@@ -443,6 +517,11 @@ async def _post_init(app: Application) -> None:
             if n: log.info("Đã lưu %d file đơn vị hành chính vào %s", n, DIV_DIR)
         except Exception as e:
             log.warning("Không tải được dữ liệu hành chính: %s", e)
+        for sk in DEFAULT_SKILLS:
+            try:
+                await asyncio.to_thread(_sync_skill, sk)
+            except Exception as e:
+                log.warning("Không tải được skill %s: %s", sk, e)
     asyncio.create_task(_bg())
 
 
@@ -464,6 +543,8 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("learn_divisions", learn_divisions))
     app.add_handler(CommandHandler("div", divisions))
+    app.add_handler(CommandHandler("learn_skill", learn_skill))
+    app.add_handler(CommandHandler("skill", show_skill))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("run", cmd_run))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
