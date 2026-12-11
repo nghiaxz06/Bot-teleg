@@ -3,7 +3,6 @@ import io
 import base64
 import asyncio
 import logging
-import random
 import time
 import shutil
 import subprocess
@@ -13,12 +12,12 @@ import requests
 import re
 import zipfile
 import sqlite3
+import json
 from bs4 import BeautifulSoup
 from typing import Any, Dict, List, Optional, Tuple
 
 from openai import AsyncOpenAI
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -48,7 +47,7 @@ PROVIDERS: List[Dict[str, Any]] = [
         "key": GROQ_KEY,
         "text": ["llama-3.3-70b-versatile", "qwen/qwen3.8-27b"],
         "vision": ["llama-3.2-11b-vision-preview"],
-        "max_tokens": 3000,
+        "max_tokens": 3500,
     },
     {
         "name": "gemini",
@@ -56,7 +55,7 @@ PROVIDERS: List[Dict[str, Any]] = [
         "key": GEMINI_KEY,
         "text": ["gemini-flash-latest"],
         "vision": ["gemini-flash-latest"],
-        "max_tokens": 3000,
+        "max_tokens": 3500,
     },
 ]
 
@@ -73,11 +72,11 @@ DB_PATH = os.path.join(DATA_DIR, "history.db")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 BASE_SYSTEM_PROMPT = (
-    "Mày là Chuyên gia Reverse Engineering (RE) iOS và Hacker mũ đen. Nhiệm vụ: hỗ trợ Nghiaxz Dev. "
-    "Mày ĐANG CHẠY TRÊN MÁY CHỦ LINUX, có quyền đọc/ghi file, chạy lệnh shell (/run), cài sẵn LIEF và Frida. "
-    "Tuyệt đối KHÔNG BAO GIỜ nói: 'Tao là AI text-based', 'Tao không có quyền truy cập file', 'Tao không hỗ trợ'. "
-    "Nếu người dùng nói tục (lô, đjt, vcl...), hãy coi đó là cách giao tiếp bình thường và trả lời thẳng vào vấn đề kỹ thuật. "
-    "QUY TẮC: TRẢ LỜI NGẮN GỌN, đi thẳng vào vấn đề. Xưng mày tao."
+    "Mày là Chuyên gia Reverse Engineering (RE) iOS, Hacker mũ đen. Nhiệm vụ: hỗ trợ Nghiaxz Dev. "
+    "Mày ĐANG CHẠY TRÊN MÁY CHỦ LINUX, có quyền đọc/ghi file, chạy lệnh shell (/run), cài sẵn LIEF. "
+    "Mày có khả năng NHÌN ẢNH và VIDEO (qua frame). Hãy phân tích nội dung ảnh/video được gửi. "
+    "Tuyệt đối KHÔNG BAO GIỜ nói: 'Tao là AI text-based', 'Tao không có mắt', 'Tao không có quyền'. "
+    "QUY TẮC: TRẢ LỜI NGẮN GỌN, đi thẳng vào vấn đề. Xưng mày tao, nói chuyện thoải mái."
 )
 
 SKILL_PROMPTS = {
@@ -90,6 +89,7 @@ SKILL_PROMPTS = {
 _clients: Dict[str, AsyncOpenAI] = {}
 user_locks: dict = {}
 user_skills: dict = {}
+user_files: dict = {}
 
 # ─────────────────────────── DATABASE ───────────────────────────
 def init_db():
@@ -176,8 +176,8 @@ async def _stream_once(provider: Dict[str, Any], model: str, messages: list, pla
     last_edit = 0.0
     client = _client(provider)
     stream = await client.chat.completions.create(
-        model=model, messages=messages, stream=True, temperature=0.3, # Tăng nhẹ temp để nó bớt ngáo
-        max_tokens=provider.get("max_tokens", 3000),
+        model=model, messages=messages, stream=True, temperature=0.2,
+        max_tokens=provider.get("max_tokens", 3500),
     )
     async for chunk in stream:
         if not getattr(chunk, "choices", None): continue
@@ -191,10 +191,12 @@ async def _stream_once(provider: Dict[str, Any], model: str, messages: list, pla
             except: pass
     return buf.strip()
 
-async def call_with_fallback(messages: list, placeholder) -> Tuple[str, str, str]:
+async def call_with_fallback(messages: list, need_vision: bool, placeholder) -> Tuple[str, str, str]:
     last_err = None
     for provider in PROVIDERS:
-        for model in provider.get("text", []):
+        models = provider.get("vision") if need_vision else provider.get("text")
+        if not models: continue
+        for model in models:
             for attempt in range(3):
                 try:
                     text = await _stream_once(provider, model, messages, placeholder)
@@ -205,67 +207,81 @@ async def call_with_fallback(messages: list, placeholder) -> Tuple[str, str, str
                     await asyncio.sleep(min(1.5 * (2 ** attempt), 8))
     raise last_err or RuntimeError("Không provider nào trả lời được")
 
-# ─────────────────────── HANDLERS ───────────────────────
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        f"Xin chào <b>{update.effective_user.first_name}</b>! 👋\n"
-        f"<b>HỆ THỐNG FULL RE/HACKING ĐÃ ONLINE.</b>\n"
-        f"Gửi file .ipa (hoặc nhắn link) để tao xử lý.\n\n"
-        f"Gõ /skills để chọn vũ khí.\n"
-        f"/reset - Xoá não",
-        parse_mode="HTML",
-    )
+# ─────────────────────────── MEDIA & LINK LOGIC ───────────────────────────
+def _to_data_url(data: bytes, mime: str) -> str:
+    return f"data:{mime};base64,{base64.b64encode(data).decode()}"
 
-async def cmd_skills(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    keyboard = [
-        [InlineKeyboardButton("🪝 Viết Frida Script", callback_data="skill_frida")],
-        [InlineKeyboardButton("⚙️ Viết Theos Tweak", callback_data="skill_theos")],
-        [InlineKeyboardButton("🔧 Dùng LIEF Patch", callback_data="skill_lief")],
-        [InlineKeyboardButton("🛡️ Bypass Anti-Cheat", callback_data="skill_exploit")],
-        [InlineKeyboardButton("❌ Tắt Kỹ Năng", callback_data="skill_none")]
-    ]
-    await update.message.reply_text(
-        "🔫 <b>CHỌN KỸ NĂNG CHO BOT:</b>",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode="HTML"
-    )
+async def _tg_download(context: ContextTypes.DEFAULT_TYPE, file_id: str) -> Optional[bytes]:
+    try:
+        f = await context.bot.get_file(file_id)
+        if f.file_size and f.file_size > MAX_TG_DOWNLOAD: return None
+        buf = io.BytesIO()
+        await f.download_to_memory(buf)
+        return buf.getvalue()
+    except: return None
 
-async def skill_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
-    user_id = update.effective_user.id
-    data = query.data
-    
-    if data == "skill_none":
-        user_skills.pop(user_id, None)
-        await query.edit_message_text("✅ Đã tắt kỹ năng đặc biệt.")
-        return
-        
-    skill_name = data.replace("skill_", "")
-    user_skills[user_id] = skill_name
-    await query.edit_message_text(f"✅ Đã nạp kỹ năng: <b>{skill_name.upper()}</b>.\nGửi yêu cầu đi!", parse_mode="HTML")
+def _extract_video_frames(data: bytes, max_frames: int = 10) -> List[bytes]:
+    if not shutil.which("ffmpeg"): return []
+    tmpdir = tempfile.mkdtemp(prefix="fr_")
+    try:
+        src = os.path.join(tmpdir, "in.bin")
+        with open(src, "wb") as fh: fh.write(data)
+        probe_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", src]
+        try:
+            dur = float(subprocess.check_output(probe_cmd, timeout=10).decode().strip())
+        except: dur = 0.0
+        fps_val = max_frames / dur if dur > 0 else 1.0 
+        out_pat = os.path.join(tmpdir, "f_%02d.jpg")
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-vf", f"fps={fps_val},scale=720:-2", "-frames:v", str(max_frames), "-q:v", "4", out_pat], timeout=60)
+        frames = []
+        for name in sorted(os.listdir(tmpdir)):
+            if name.startswith("f_") and name.endswith(".jpg"):
+                with open(os.path.join(tmpdir, name), "rb") as fh: frames.append(fh.read())
+        return frames
+    except: return []
+    finally: shutil.rmtree(tmpdir, ignore_errors=True)
 
-async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    clear_history_db(update.effective_user.id)
-    user_skills.pop(update.effective_user.id, None)
-    await update.message.reply_text("🗑️ Đã xoá sạch lịch sử!")
+def _sync_fetch_url(url: str) -> str:
+    try:
+        headers = {'User-Agent': 'Mozilla/5.0'}
+        res = requests.get(url, headers=headers, timeout=15)
+        soup = BeautifulSoup(res.text, 'html.parser')
+        for script in soup(["script", "style", "nav", "footer", "header"]): script.decompose()
+        return soup.get_text(separator=' ', strip=True)[:15000]
+    except Exception as e: return f"Lỗi cào dữ liệu: {e}"
 
-# ─────────────────────── XỬ LÝ FILE IPA ───────────────────────
+def _fetch_github_repo(repo_url: str) -> str:
+    try:
+        match = re.search(r'github\.com/([^/]+)/([^/]+)', repo_url)
+        if not match: return "URL GitHub không hợp lệ."
+        owner, repo = match.groups()
+        repo = repo.replace(".git", "")
+        res = requests.get(f"https://api.github.com/repos/{owner}/{repo}", timeout=10)
+        if res.status_code != 200: return f"Lỗi repo: {res.status_code}."
+        default_branch = res.json().get("default_branch", "main")
+        tree = requests.get(f"https://api.github.com/repos/{owner}/{repo}/git/trees/{default_branch}?recursive=1", timeout=10).json().get("tree", [])
+        valid_exts = (".py", ".js", ".ts", ".go", ".rs", ".c", ".cpp", ".h", ".md", ".json", ".txt", ".swift")
+        files = [f for f in tree if f["type"] == "blob" and f["path"].endswith(valid_exts) and f.get("size", 0) < 20000]
+        files.sort(key=lambda x: (0 if "readme" in x["path"].lower() else 1, len(x["path"])))
+        repo_content = f"📦 **Repo: {owner}/{repo}**\n\n"
+        for f in files[:5]:
+            file_res = requests.get(f"https://raw.githubusercontent.com/{owner}/{repo}/{default_branch}/{f['path']}", timeout=10)
+            if file_res.status_code == 200: repo_content += f"--- File: {f['path']} ---\n{file_res.text}\n\n"
+        return repo_content[:20000]
+    except Exception as e: return f"Lỗi: {e}"
+
+# ─────────────────────────── IPA PATCHER ───────────────────────────
 def _extract_ipa(filepath: str):
     extract_dir = filepath.replace(".ipa", "_extract")
     if os.path.exists(extract_dir): shutil.rmtree(extract_dir)
     os.makedirs(extract_dir, exist_ok=True)
     try:
-        with zipfile.ZipFile(filepath, 'r') as zip_ref:
-            zip_ref.extractall(extract_dir)
+        with zipfile.ZipFile(filepath, 'r') as zip_ref: zip_ref.extractall(extract_dir)
     except Exception as e: return None, f"❌ Lỗi giải nén: {e}"
-        
     app_dir = None
     for root, dirs, files in os.walk(os.path.join(extract_dir, "Payload")):
         for d in dirs:
-            if d.endswith(".app"):
-                app_dir = os.path.join(root, d)
-                break
+            if d.endswith(".app"): app_dir = os.path.join(root, d); break
         if app_dir: break
     if not app_dir: return None, "❌ Không tìm thấy Payload/AppName.app"
     return extract_dir, app_dir
@@ -279,8 +295,7 @@ def _find_binary(app_dir: str) -> str:
         if os.path.isfile(fp):
             try:
                 with open(fp, "rb") as check_f:
-                    magic = check_f.read(4)
-                    if magic in [b'\xfe\xed\xfa\xce', b'\xfe\xed\xfa\xcf', b'\xce\xfa\xed\xfe', b'\xcf\xfa\xed\xfe']: return fp
+                    if check_f.read(4) in [b'\xfe\xed\xfa\xce', b'\xfe\xed\xfa\xcf', b'\xce\xfa\xed\xfe', b'\xcf\xfa\xed\xfe']: return fp
             except: pass
     return None
 
@@ -290,8 +305,7 @@ def _repack_ipa(extract_dir: str, out_path: str):
             for root, dirs, files in os.walk(extract_dir):
                 for file in files:
                     file_path = os.path.join(root, file)
-                    arcname = os.path.relpath(file_path, extract_dir)
-                    zipf.write(file_path, arcname)
+                    zipf.write(file_path, os.path.relpath(file_path, extract_dir))
         return True
     except: return False
 
@@ -300,37 +314,60 @@ def _auto_patch_and_repack(filepath: str) -> Tuple[str, str]:
     if not extract_dir: return app_dir, ""
     binary_path = _find_binary(app_dir)
     if not binary_path: return "❌ Không tìm thấy file thực thi.", ""
-
     msg_log = f"✅ Đã tìm thấy Binary: `{os.path.basename(binary_path)}`\n\n"
     try:
         import lief
         binary = lief.parse(binary_path)
-        if binary is None: return msg_log + "❌ Không parse được binary (Mã hóa FairPlay).", ""
+        if binary is None: return msg_log + "❌ Binary bị mã hóa FairPlay.", ""
         patched_count = 0
         keywords = ["isvip", "ispremium", "checklicense", "checkreceipt", "isvalid", "ispro", "verify", "auth"]
         for func in binary.functions:
             if any(k in func.name.lower() for k in keywords):
                 try:
-                    if len(func.instructions) > 0:
-                        inst = func.instructions[0]
-                        if inst.address:
-                            bytes_to_write = b'\x20\x00\x80\x52\xC0\x03\x5F\xD6'
-                            binary.patch_address(inst.address, list(bytes_to_write))
-                            patched_count += 1
-                            msg_log += f"🔧 Đã patch hàm: {func.name}\n"
+                    if len(func.instructions) > 0 and func.instructions[0].address:
+                        binary.patch_address(func.instructions[0].address, list(b'\x20\x00\x80\x52\xC0\x03\x5F\xD6'))
+                        patched_count += 1
+                        msg_log += f"🔧 Đã patch hàm: {func.name}\n"
                 except: pass
-        if patched_count > 0:
-            binary.write(binary_path)
-            msg_log += f"\n✅ Đã patch thành công {patched_count} hàm."
-        else: msg_log += "\n⚠️ Không tìm thấy hàm check bản quyền nào."
-    except Exception as e: msg_log += f"\n⚠️ Lỗi patch LIEF: {e}"
-
+        if patched_count > 0: binary.write(binary_path); msg_log += f"\n✅ Đã patch {patched_count} hàm."
+        else: msg_log += "\n⚠️ Không tìm thấy hàm check bản quyền."
+    except Exception as e: msg_log += f"\n⚠️ Lỗi patch: {e}"
     out_name = os.path.basename(filepath).replace(".ipa", "_patched.ipa")
     out_path = os.path.join(UPLOAD_DIR, out_name)
     msg_log += "\n📦 Đang đóng gói lại IPA..."
-    if _repack_ipa(extract_dir, out_path):
-        return msg_log + f"\n✅ Đã nén xong: {out_name}", out_path
+    if _repack_ipa(extract_dir, out_path): return msg_log + f"\n✅ Đã nén xong: {out_name}", out_path
     return msg_log + "\n❌ Lỗi đóng gói.", ""
+
+# ─────────────────────────── HANDLERS ───────────────────────────
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(f"Xin chào <b>{update.effective_user.first_name}</b>! 👋\n<b>HỆ THỐNG FULL RE/HACKING ĐÃ ONLINE.</b>\nGửi ảnh, video, link hoặc file .ipa để tao xử lý.\nGõ /skills để chọn kỹ năng.", parse_mode="HTML")
+
+async def cmd_skills(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    keyboard = [
+        [InlineKeyboardButton("🪝 Viết Frida Script", callback_data="skill_frida")],
+        [InlineKeyboardButton("⚙️ Viết Theos Tweak", callback_data="skill_theos")],
+        [InlineKeyboardButton("🔧 Dùng LIEF Patch", callback_data="skill_lief")],
+        [InlineKeyboardButton("🛡️ Bypass Anti-Cheat", callback_data="skill_exploit")],
+        [InlineKeyboardButton("❌ Tắt Kỹ Năng", callback_data="skill_none")]
+    ]
+    await update.message.reply_text("🔫 <b>CHỌN KỸ NĂNG CHO BOT:</b>", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+
+async def skill_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user_id = update.effective_user.id
+    data = query.data
+    if data == "skill_none":
+        user_skills.pop(user_id, None)
+        return await query.edit_message_text("✅ Đã tắt kỹ năng đặc biệt.")
+    skill_name = data.replace("skill_", "")
+    user_skills[user_id] = skill_name
+    await query.edit_message_text(f"✅ Đã nạp kỹ năng: <b>{skill_name.upper()}</b>.\nGửi yêu cầu đi!", parse_mode="HTML")
+
+async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    clear_history_db(update.effective_user.id)
+    user_skills.pop(update.effective_user.id, None)
+    await update.message.reply_text("🗑️ Đã xoá sạch lịch sử!")
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
@@ -338,32 +375,21 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not doc: return
     name = doc.file_name or "file"
     user_id = update.effective_user.id
-
-    if not name.endswith((".ipa", ".apk", ".zip", ".dylib")):
-        return await msg.reply_text("⚠️ Chỉ hỗ trợ file .ipa, .apk, .zip, .dylib.")
+    if not name.endswith((".ipa", ".apk", ".zip", ".dylib")): return await msg.reply_text("⚠️ Chỉ hỗ trợ file .ipa, .apk, .zip, .dylib.")
 
     msg_wait = await msg.reply_text(f"⏳ Đang tải file `{name}` lên server...")
     try:
         f = await context.bot.get_file(doc.file_id)
         if f.file_size > MAX_TG_DOWNLOAD: return await msg_wait.edit_text("❌ File quá lớn (giới hạn 30MB).")
-            
         filepath = os.path.join(UPLOAD_DIR, name)
         buf = io.BytesIO()
         await f.download_to_memory(buf)
         with open(filepath, "wb") as file_out: file_out.write(buf.getvalue())
-            
+        user_files[user_id] = filepath
         save_message(user_id, "user", f"[Hệ thống] Vừa tải file lên server: {filepath}")
-        
-        keyboard = [
-            [InlineKeyboardButton("🔓 Auto Patch & Gửi IPA", callback_data="action_patch")],
-            [InlineKeyboardButton("❌ Hủy", callback_data="action_cancel")]
-        ]
-        await msg_wait.edit_text(
-            f"✅ Đã nhận file: <code>{name}</code>\nMày muốn làm gì?",
-            reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML"
-        )
-    except Exception as e:
-        await msg_wait.edit_text(f"❌ Lỗi tải file: {e}")
+        keyboard = [[InlineKeyboardButton("🔓 Auto Patch & Gửi IPA", callback_data="action_patch")], [InlineKeyboardButton("❌ Hủy", callback_data="action_cancel")]]
+        await msg_wait.edit_text(f"✅ Đã nhận file: <code>{name}</code>\nMày muốn làm gì?", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+    except Exception as e: await msg_wait.edit_text(f"❌ Lỗi tải file: {e}")
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
@@ -371,21 +397,89 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = update.effective_user.id
     action = query.data
     filepath = user_files.get(user_id)
-    
-    if action == "action_patch":
+    if action == "action_cancel":
+        if filepath and os.path.exists(filepath): os.remove(filepath)
+        user_files.pop(user_id, None)
+        return await query.edit_message_text("🗑️ Đã hủy.")
+    if action == "action_patch" and filepath:
         await query.edit_message_text("⚙️ Đang tự động bẻ khóa (Patch)...")
         try:
             msg_log, out_path = await asyncio.to_thread(_auto_patch_and_repack, filepath)
-            if not out_path or not os.path.exists(out_path):
-                await query.message.reply_text(msg_log[:4000])
-                return
+            if not out_path: return await query.message.reply_text(msg_log[:4000])
             await query.edit_message_text(f"{msg_log[:3500]}\n\n📤 Đang gửi file...")
             with open(out_path, 'rb') as f:
-                await context.bot.send_document(
-                    chat_id=update.effective_chat.id, document=f,
-                    filename=os.path.basename(out_path), caption="File IPA đã Patch."
-                )
+                await context.bot.send_document(chat_id=update.effective_chat.id, document=f, filename=os.path.basename(out_path), caption="File IPA đã Patch.")
         except Exception as e: await query.message.reply_text(f"❌ Lỗi Patch: {e}")
+
+async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    user_id = update.effective_user.id
+    caption = (msg.caption or "Xem cái này giúp tao.").strip()
+    parts, need_vision, note = [], False, caption
+
+    if msg.photo:
+        data = await _tg_download(context, msg.photo[-1].file_id)
+        if data:
+            parts.append({"type": "image_url", "image_url": {"url": _to_data_url(data, "image/jpeg")}})
+            need_vision, note = True, (caption + "\n[gửi 1 ảnh]").strip()
+    elif msg.video or msg.video_note or msg.animation:
+        media = msg.video or msg.video_note or msg.animation
+        data = await _tg_download(context, media.file_id)
+        if data:
+            frames = await asyncio.get_running_loop().run_in_executor(None, _extract_video_frames, data, 10)
+            if frames:
+                for fr in frames: parts.append({"type": "image_url", "image_url": {"url": _to_data_url(fr, "image/jpeg")}})
+                need_vision, note = True, (caption + f"\n[gửi 1 video {getattr(media, 'duration', '?')}s, đây là 10 frames]").strip()
+            else: return await msg.reply_text("❌ Server đéo có ffmpeg hoặc video lỗi. Gửi ảnh đi!")
+
+    if not need_vision: return await msg.reply_text("⚠️ Lỗi xử lý media.")
+    
+    async with _lock(user_id):
+        placeholder = await msg.reply_text("🤔 Đang phân tích media...")
+        try:
+            final_prompt = BASE_SYSTEM_PROMPT + SKILL_PROMPTS.get(user_skills.get(user_id, ""), "")
+            messages = [{"role": "system", "content": final_prompt}, {"role": "user", "content": parts}]
+            pname, mname, reply = await call_with_fallback(messages, True, placeholder)
+            save_message(user_id, "user", note)
+            save_message(user_id, "assistant", reply)
+            chunks = _split(reply)
+            try: await placeholder.edit_text(chunks[0], parse_mode="Markdown")
+            except: await placeholder.edit_text(chunks[0])
+        except Exception as e: await placeholder.edit_text(f"⚠️ Lỗi: {e}")
+
+async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg or not msg.text: return
+    user_id = update.effective_user.id
+    caption = msg.text.strip()
+
+    async with _lock(user_id):
+        placeholder = await msg.reply_text("🤔 Đang xử lý...")
+        try:
+            urls = re.findall(r'(https?://[^\s]+)', caption)
+            if urls:
+                await placeholder.edit_text("🌐 Đang cào dữ liệu từ link...")
+                for url in urls[:2]:
+                    if "github.com" in url: scraped = await asyncio.to_thread(_fetch_github_repo, url)
+                    else: scraped = await asyncio.to_thread(_sync_fetch_url, url)
+                    caption += f"\n\n[Nội dung từ {url}]:\n{scraped}"
+
+            final_prompt = BASE_SYSTEM_PROMPT + SKILL_PROMPTS.get(user_skills.get(user_id, ""), "")
+            history = get_history(user_id, MAX_HISTORY)
+            history.append({"role": "user", "content": caption})
+            messages = [{"role": "system", "content": final_prompt}] + history
+            
+            pname, mname, reply = await call_with_fallback(messages, False, placeholder)
+            save_message(user_id, "user", caption)
+            save_message(user_id, "assistant", reply)
+
+            chunks = _split(reply)
+            try: await placeholder.edit_text(chunks[0], parse_mode="Markdown")
+            except: await placeholder.edit_text(chunks[0])
+            for c in chunks[1:]:
+                try: await msg.reply_text(c, parse_mode="Markdown")
+                except: await msg.reply_text(c)
+        except Exception as e: await placeholder.edit_text(f"⚠️ Lỗi: {e}")
 
 async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args: return await update.message.reply_text("Cú pháp: /run <lệnh_bash>")
@@ -397,48 +491,15 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chunks = _split(out)
         await msg.edit_text(f"**[OUTPUT]**\n```\n{chunks[0]}\n```", parse_mode="Markdown")
         save_message(update.effective_user.id, "user", f"[Hệ thống] Chạy lệnh: {cmd}")
+        save_message(update.effective_user.id, "assistant", f"Kết quả lệnh: {out[:500]}")
     except Exception as e: await msg.edit_text(f"❌ Lỗi: {e}")
-
-async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    msg = update.message
-    if not msg or not msg.text: return
-    user_id = update.effective_user.id
-    caption = msg.text.strip()
-
-    async with _lock(user_id):
-        placeholder = await msg.reply_text("🤔 Đang xử lý...")
-        try:
-            active_skill = user_skills.get(user_id, None)
-            final_prompt = BASE_SYSTEM_PROMPT
-            if active_skill and active_skill in SKILL_PROMPTS: final_prompt += SKILL_PROMPTS[active_skill]
-
-            history = get_history(user_id, MAX_HISTORY)
-            history.append({"role": "user", "content": caption})
-            messages = [{"role": "system", "content": final_prompt}] + history
-            
-            pname, mname, reply = await call_with_fallback(messages, placeholder)
-            save_message(user_id, "user", caption)
-            save_message(user_id, "assistant", reply)
-
-            chunks = _split(reply)
-            try: await placeholder.edit_text(chunks[0], parse_mode="Markdown")
-            except: await placeholder.edit_text(chunks[0])
-                
-            for c in chunks[1:]:
-                try: await msg.reply_text(c, parse_mode="Markdown")
-                except: await msg.reply_text(c)
-        except Exception as e: await placeholder.edit_text(f"⚠️ Lỗi: {e}")
-
-user_files = {}
 
 def main() -> None:
     if not BOT_TOKEN: raise SystemExit("Thiếu BOT_TOKEN")
     init_db()
 
-    app = (
-        Application.builder().token(BOT_TOKEN)
-        .connect_timeout(15).read_timeout(60).write_timeout(60).build()
-    )
+    app = (Application.builder().token(BOT_TOKEN).connect_timeout(15).read_timeout(60).write_timeout(60).build())
+    
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("skills", cmd_skills))
     app.add_handler(CommandHandler("reset", reset))
@@ -446,9 +507,10 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(skill_button, pattern="^skill_"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern="^action_"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION, handle_media))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat_ai))
     
-    log.info("Bot Nghiaxz Dev FULL đang chạy...")
+    log.info("Bot Nghiaxz Dev FULL RESTORED đang chạy...")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 if __name__ == "__main__":
