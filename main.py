@@ -8,7 +8,7 @@ import time
 import shutil
 import subprocess
 import tempfile
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from openai import AsyncOpenAI
 from telegram import Update
@@ -30,38 +30,61 @@ log = logging.getLogger("mani")
 # ─────────────────────────── CẤU HÌNH ───────────────────────────
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-AI_KEY = os.getenv("AI_KEY", "")
-AI_URL = os.getenv("AI_URL", "https://api.orcarouter.ai/v1")
 
-def _chain(env_name: str, default: List[str]) -> List[str]:
-    raw = os.getenv(env_name, "")
-    items = [x.strip() for x in raw.split(",") if x.strip()]
-    return items or default
+# Key nào cũng đọc được từ env trước, env trống thì dùng key nhúng bên dưới.
+def _env_key(name: str, default: str) -> str:
+    return os.getenv(name, "").strip() or default
 
-# Model text: [0] là model chính, các model sau là fallback khi 429 / lỗi
-MODEL_CHAIN = _chain(
-    "MODEL_CHAIN",
-    [
-        "deepseek/deepseek-v4-flash-free",
-        "deepseek/deepseek-chat",
-    ],
-)
 
-# Model xem ảnh: phải là model có vision. Sửa theo model OrcaRouter m đang có.
-VISION_CHAIN = _chain(
-    "VISION_CHAIN",
-    [
-        "qwen/qwen3-vl-8b-instruct",
-        "qwen/qwen2.5-vl-7b-instruct",
-        "gpt-4o-mini",
-    ],
-)
+# ĐÃ XÓA KEY NHÚNG, BẮT BUỘC LẤY TỪ RAILWAY VARIABLES
+GROQ_KEY = _env_key("GROQ_KEY", "")
+GEMINI_KEY = _env_key("GEMINI_KEY", "")
+DEEPSEEK_KEY = _env_key("DEEPSEEK_KEY", "")
+SAMBANOVA_KEY = _env_key("SAMBANOVA_KEY", "")
 
-# Giới hạn tải file của Telegram Bot API: 20MB
+EXTRA_PROVIDERS: List[Dict[str, Any]] = []
+
+PROVIDERS: List[Dict[str, Any]] = [
+    {
+        "name": "groq",
+        "base": "https://api.groq.com/openai/v1",
+        "key": GROQ_KEY,
+        "text": ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"],
+        "vision": ["qwen/qwen3.8-27b"],   
+        "max_tokens": 1400,
+    },
+    {
+        "name": "gemini",
+        "base": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "key": GEMINI_KEY,
+        "text": ["gemini-flash-latest", "gemini-3.5-flash", "gemini-flash-lite-latest"],
+        "vision": ["gemini-flash-latest", "gemini-3.5-flash", "gemini-flash-lite-latest"],
+        "max_tokens": 2048,
+    },
+    {
+        "name": "sambanova",
+        "base": "https://api.sambanova.ai/v1",
+        "key": SAMBANOVA_KEY,
+        "text": ["gpt-oss-120b", "GLM-5.3", "MiniMax-M3.1-Flash"],
+        "vision": [],  
+        "max_tokens": 1400,
+    },
+    {
+        "name": "deepseek",
+        "base": "https://api.deepseek.com/v1",
+        "key": DEEPSEEK_KEY,
+        "text": ["deepseek-flash", "deepseek-v4-pro"],
+        "vision": ["deepseek-flash"],  
+        "max_tokens": 1600,
+    },
+] + EXTRA_PROVIDERS
+
+PROVIDERS = [p for p in PROVIDERS if p.get("key")]
+
 MAX_TG_DOWNLOAD = 20 * 1024 * 1024
-MAX_TEXT_FILE = 60_000          # ký tự tối đa khi đọc file code
-MAX_HISTORY = 8                 # số lượt giữ trong bộ nhớ (giảm = nhanh hơn, đỡ token)
-MAX_REPLY_CHARS = 3800          # Telegram giới hạn 4096, chừa biên
+MAX_TEXT_FILE = 60_000
+MAX_HISTORY = 8
+MAX_REPLY_CHARS = 3800
 REQUEST_TIMEOUT = 45.0
 
 SYSTEM_PROMPT = (
@@ -70,21 +93,29 @@ SYSTEM_PROMPT = (
     "UnityFramework, global-metadata.dat), phân tích cơ chế license/key, patch & mod app/game, "
     "hook runtime, crack/bypass kiểm tra bản quyền trên thiết bị mình sở hữu, build & đóng gói lại "
     "IPA/APK, sửa lỗi build, crash, ký và cài đặt. "
+    "Người dùng hay gửi ảnh chụp màn hình (app báo lỗi, code, menu mod, log terminal, hex dump, "
+    "thông báo iOS) và video quay màn hình: luôn đọc kỹ chữ/nội dung trong ảnh rồi trả lời đúng "
+    "vấn đề trong ảnh, coi đó là phần chính của việc. "
     "Trả lời ngắn, thực dụng, xưng mày tao, nói chuyện thoải mái. "
     "Khi đưa code thì đưa code chạy được, chỉ rõ chỗ cần thay, đừng giải thích dài dòng. "
     "Ngoài mảng này thì nói thẳng là không phải việc của mày rồi kéo lại đúng việc."
 )
 
-ai_client = AsyncOpenAI(
-    api_key=AI_KEY,
-    base_url=AI_URL,
-    timeout=REQUEST_TIMEOUT,
-    max_retries=0,  # tự retry bên dưới, để openai retry thì bị nhân đôi thời gian
-)
-
+_clients: Dict[str, AsyncOpenAI] = {}
 user_histories: dict = {}
 user_locks: dict = {}
-active_model = {"text": MODEL_CHAIN[0], "vision": VISION_CHAIN[0]}
+last_used = {"provider": "-", "model": "-"}
+
+
+def _client(p: Dict[str, Any]) -> AsyncOpenAI:
+    if p["name"] not in _clients:
+        _clients[p["name"]] = AsyncOpenAI(
+            api_key=p["key"],
+            base_url=p["base"],
+            timeout=REQUEST_TIMEOUT,
+            max_retries=0,
+        )
+    return _clients[p["name"]]
 
 
 # ─────────────────────────── TIỆN ÍCH ───────────────────────────
@@ -97,7 +128,6 @@ def _lock(user_id: int) -> asyncio.Lock:
 
 
 def _split(text: str, size: int = MAX_REPLY_CHARS) -> List[str]:
-    """Chia tin nhắn dài thành nhiều phần, ưu tiên cắt ở xuống dòng."""
     if len(text) <= size:
         return [text]
     parts, buf = [], ""
@@ -121,7 +151,6 @@ def _to_data_url(data: bytes, mime: str) -> str:
 
 
 async def _tg_download(context: ContextTypes.DEFAULT_TYPE, file_id: str) -> Optional[bytes]:
-    """Tải file từ Telegram về RAM. Trả None nếu quá 20MB."""
     try:
         f = await context.bot.get_file(file_id)
         if f.file_size and f.file_size > MAX_TG_DOWNLOAD:
@@ -135,7 +164,6 @@ async def _tg_download(context: ContextTypes.DEFAULT_TYPE, file_id: str) -> Opti
 
 
 def _extract_video_frames(data: bytes, count: int = 3) -> List[bytes]:
-    """Cắt vài khung hình từ video bằng ffmpeg. Không có ffmpeg thì trả rỗng."""
     if not shutil.which("ffmpeg"):
         return []
     tmpdir = tempfile.mkdtemp(prefix="fr_")
@@ -168,7 +196,6 @@ def _extract_video_frames(data: bytes, count: int = 3) -> List[bytes]:
 
 
 def _read_text_file(name: str, data: bytes) -> Optional[str]:
-    """Đọc file code/text thành chuỗi."""
     lname = (name or "").lower()
     ok_ext = (".py", ".js", ".ts", ".m", ".mm", ".swift", ".c", ".cpp", ".h", ".hpp",
               ".java", ".kt", ".sh", ".json", ".txt", ".md", ".log", ".yaml", ".yml",
@@ -185,7 +212,6 @@ def _read_text_file(name: str, data: bytes) -> Optional[str]:
 
 
 async def _typing_loop(context: ContextTypes.DEFAULT_TYPE, chat_id: int, stop: asyncio.Event):
-    """Giữ trạng thái 'đang gõ' liên tục cho tới khi có kết quả."""
     while not stop.is_set():
         try:
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
@@ -208,16 +234,21 @@ def _status_code(err: Exception) -> Optional[int]:
     return None
 
 
-async def _stream_once(model: str, messages: list, placeholder) -> str:
-    """Gọi 1 model, stream và cập nhật dần vào tin nhắn. Trả full text."""
+async def _stream_once(
+    provider: Dict[str, Any],
+    model: str,
+    messages: list,
+    placeholder,
+) -> str:
     buf = ""
     last_edit = 0.0
-    stream = await ai_client.chat.completions.create(
+    client = _client(provider)
+    stream = await client.chat.completions.create(
         model=model,
         messages=messages,
         stream=True,
         temperature=0.6,
-        max_tokens=1400,
+        max_tokens=provider.get("max_tokens", 1400),
     )
     async for chunk in stream:
         if not getattr(chunk, "choices", None):
@@ -228,7 +259,6 @@ async def _stream_once(model: str, messages: list, placeholder) -> str:
             continue
         buf += piece
         now = time.monotonic()
-        # Telegram giới hạn ~1 lần sửa/giây → sửa mỗi 1.1s cho an toàn
         if now - last_edit > 1.1 and len(buf) > 8:
             last_edit = now
             try:
@@ -238,44 +268,74 @@ async def _stream_once(model: str, messages: list, placeholder) -> str:
     return buf.strip()
 
 
+def _build_plan(need_vision: bool) -> List[Tuple[Dict[str, Any], List[str]]]:
+    """Danh sách (provider, models) theo thứ tự thử."""
+    plan = []
+    for p in PROVIDERS:
+        models = p.get("vision") if need_vision else p.get("text")
+        models = [m for m in (models or []) if m]
+        if need_vision and not models:
+            continue
+        if models:
+            plan.append((p, models))
+    return plan
+
+
 async def call_with_fallback(
     messages: list,
-    models: List[str],
+    need_vision: bool,
     placeholder,
-) -> Tuple[str, str]:
+) -> Tuple[str, str, str]:
     """
-    Thử lần lượt từng model, mỗi model retry 429 với backoff.
-    Trả về (model_đã_dùng, nội_dung).
+    Thử lần lượt: provider → model → 3 lần retry có backoff.
+    Trả về (provider, model, nội_dung).
     """
+    plan = _build_plan(need_vision)
+    if not plan:
+        raise RuntimeError("Không có provider nào phù hợp (ảnh cần provider có vision)")
+
     last_err = None
-    for model in models:
-        for attempt in range(3):
-            try:
-                text = await _stream_once(model, messages, placeholder)
-                if text:
-                    return model, text
-                last_err = RuntimeError("model trả về rỗng")
-            except Exception as e:
-                last_err = e
-                code = _status_code(e)
-                msg = str(e).lower()
-                # 429 / 5xx / timeout → chờ rồi thử lại
-                retryable = code in (429, 500, 502, 503, 504) or "timeout" in msg or "overload" in msg
-                if not retryable:
-                    log.warning("model %s lỗi không retry: %s", model, e)
-                    break
-                wait = min(1.5 * (2 ** attempt) + random.uniform(0, 0.8), 12)
-                log.info("model %s mã %s → chờ %.1fs (lần %s)", model, code, wait, attempt + 1)
+    total = sum(len(models) for _, models in plan)
+    idx = 0
+
+    for provider, models in plan:
+        for model in models:
+            idx += 1
+            for attempt in range(3):
                 try:
-                    await placeholder.edit_text(
-                        f"⏳ Model đang quá tải, thử lại sau {wait:.0f}s..."
-                        if attempt == 0 else
-                        f"⏳ Vẫn nghẽn, đang đổi model khác... ({attempt + 1}/3)"
+                    text = await _stream_once(provider, model, messages, placeholder)
+                    if text:
+                        return provider["name"], model, text
+                    last_err = RuntimeError(f"{provider['name']}/{model} trả về rỗng")
+                except Exception as e:
+                    last_err = e
+                    code = _status_code(e)
+                    msg = str(e).lower()
+                    retryable = (
+                        code in (429, 500, 502, 503, 504)
+                        or "timeout" in msg
+                        or "overload" in msg
+                        or "rate limit" in msg
+                        or "unavailable" in msg
                     )
-                except Exception:
-                    pass
-                await asyncio.sleep(wait)
-    raise last_err or RuntimeError("Không model nào trả lời được")
+                    if not retryable:
+                        log.warning("%s/%s lỗi (không retry): %s", provider["name"], model, e)
+                        break
+                    wait = min(1.5 * (2 ** attempt) + random.uniform(0, 0.8), 12)
+                    log.info("%s/%s mã %s → chờ %.1fs (lần %s)",
+                             provider["name"], model, code, wait, attempt + 1)
+                    try:
+                        await placeholder.edit_text(
+                            f"⏳ {provider['name']} đang nghẽn, thử lại sau {wait:.0f}s... "
+                            f"({idx}/{total})"
+                            if attempt == 0 else
+                            f"⏳ Vẫn nghẽn, đang đổi sang nguồn khác... ({idx}/{total})"
+                        )
+                    except Exception:
+                        pass
+                    await asyncio.sleep(wait)
+
+    raise last_err or RuntimeError("Không provider nào trả lời được")
 
 
 # ─────────────────────────── LẤY NỘI DUNG TỪ UPDATE ───────────────────────────
@@ -286,16 +346,11 @@ async def build_user_content(
     context: ContextTypes.DEFAULT_TYPE,
     caption: str,
 ) -> Tuple[list, bool, str]:
-    """
-    Trả về (content_parts, cần_vision, ghi_chú_để_lưu_history).
-    content_parts theo format OpenAI.
-    """
     msg = update.message
     parts: list = []
     need_vision = False
     note = caption
 
-    # ── Ảnh (nén sẵn của Telegram) ──
     if msg.photo:
         data = await _tg_download(context, msg.photo[-1].file_id)
         if data:
@@ -308,7 +363,6 @@ async def build_user_content(
                           "text": "[Người dùng gửi 1 ảnh nhưng tải thất bại hoặc quá 20MB]"})
             note = (caption + "\n[ảnh tải lỗi]").strip()
 
-    # ── Video ──
     elif msg.video or msg.video_note or msg.animation:
         media = msg.video or msg.video_note or msg.animation
         data = await _tg_download(context, media.file_id)
@@ -322,16 +376,18 @@ async def build_user_content(
                     parts.append({"type": "image_url",
                                   "image_url": {"url": _to_data_url(fr, "image/jpeg")}})
                 need_vision = True
-                note = (caption + f"\n[gửi 1 video {dur or '?'}s, đây là {len(frames)} khung hình trích ra]").strip()
+                note = (caption + f"\n[gửi 1 video {dur or '?'}s, "
+                                   f"đây là {len(frames)} khung hình trích ra]").strip()
             else:
                 parts.append({"type": "text",
-                              "text": f"[Người dùng gửi 1 video dài {dur or '?'}s nhưng không trích được khung hình]"})
+                              "text": f"[Người dùng gửi 1 video dài {dur or '?'}s "
+                                      f"nhưng không trích được khung hình]"})
                 note = (caption + "\n[video, không trích được frame]").strip()
         else:
-            parts.append({"type": "text", "text": "[Người dùng gửi 1 video nhưng quá 20MB, không tải được]"})
+            parts.append({"type": "text",
+                          "text": "[Người dùng gửi 1 video nhưng quá 20MB, không tải được]"})
             note = (caption + "\n[video quá 20MB]").strip()
 
-    # ── File / document ──
     elif msg.document:
         doc = msg.document
         mime = (doc.mime_type or "").lower()
@@ -357,7 +413,6 @@ async def build_user_content(
                           "text": f"[Người dùng gửi file '{name}' nhưng quá 20MB, không tải được]"})
             note = (caption + f"\n[file quá 20MB: {name}]").strip()
 
-    # ── Sticker ──
     elif msg.sticker:
         data = await _tg_download(context, msg.sticker.file_id)
         if data:
@@ -367,16 +422,15 @@ async def build_user_content(
             need_vision = True
         note = (caption + "\n[gửi 1 sticker]").strip()
 
-    # ── Chỉ text ──
     else:
         parts.append({"type": "text", "text": caption or ""})
         return parts, False, caption or ""
 
-    # Ảnh/video thường đi kèm caption; thêm text chỉ dẫn
     if caption:
         parts.insert(0, {"type": "text", "text": caption})
     else:
-        parts.insert(0, {"type": "text", "text": "Xem cái này giúp tao, nói tao thấy gì và sửa/hướng dẫn thế nào."})
+        parts.insert(0, {"type": "text",
+                         "text": "Xem cái này giúp tao, nói tao thấy gì và sửa/hướng dẫn thế nào."})
 
     return parts, need_vision, note
 
@@ -387,13 +441,17 @@ async def build_user_content(
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     user_histories[user.id] = []
+    names = ", ".join(p["name"] for p in PROVIDERS)
     await update.message.reply_text(
         f"Xin chào <b>{user.first_name}</b>! 👋\n"
         f"Đây là trợ lý code của <b>Nghiaxz Dev</b>.\n\n"
         f"Gửi được: chữ, ảnh chụp màn hình, video, file code (.py .m .swift .txt...)\n"
         f"Chuyên: tool / RE binary / mod / crack key / sửa lỗi build\n\n"
-        f"/reset — xoá trí nhớ hội thoại\n"
-        f"/model — xem model đang dùng",
+        f"Nguồn AI: {names} (tự đổi khi nghẽn)\n\n"
+        f"/reset — xoá trí nhớ\n"
+        f"/model — xem đang chạy nguồn nào\n"
+        f"/test — test từng key xem cái nào sống\n"
+        f"/models — liệt kê model từng nguồn",
         parse_mode="HTML",
     )
 
@@ -404,11 +462,65 @@ async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def show_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        "Model chữ: " + ", ".join(MODEL_CHAIN) +
-        "\nModel ảnh: " + ", ".join(VISION_CHAIN) +
-        "\nĐổi bằng biến môi trường MODEL_CHAIN / VISION_CHAIN (cách nhau dấu phẩy)."
-    )
+    lines = [f"Nguồn đang dùng: {last_used['provider']} / {last_used['model']}", ""]
+    for p in PROVIDERS:
+        lines.append(f"• {p['name']}: chữ = {', '.join(p['text']) or '-'}")
+        if p.get("vision"):
+            lines.append(f"          ảnh = {', '.join(p['vision'])}")
+    await update.message.reply_text("\n".join(lines))
+
+
+async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = await update.message.reply_text("Đang test từng nguồn, đợi xíu...")
+    lines: List[str] = []
+    for p in PROVIDERS:
+        models = []
+        for m in (p["text"][:1] + p["vision"][:1]):
+            if m and m not in models:
+                models.append(m)
+        for m in models:
+            try:
+                r = await asyncio.wait_for(
+                    _client(p).chat.completions.create(
+                        model=m,
+                        messages=[{"role": "user", "content": "ping"}],
+                        max_tokens=5,
+                        timeout=15,
+                    ),
+                    timeout=20,
+                )
+                _ = r.choices[0].message.content
+                lines.append(f"✅ {p['name']} · {m}")
+            except Exception as e:
+                code = _status_code(e)
+                lines.append(f"❌ {p['name']} · {m} → {code or type(e).__name__}: {str(e)[:90]}")
+        try:
+            await msg.edit_text("\n".join(lines)[:3900])
+        except Exception:
+            pass
+    lines.append("\nNguồn nào ❌ thì xem lại key / tên model (bấm /models).")
+    await msg.edit_text("\n".join(lines)[:3900])
+
+
+async def cmd_models(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = await update.message.reply_text("Đang lấy danh sách model...")
+    out: List[str] = []
+    for p in PROVIDERS:
+        try:
+            res = await asyncio.wait_for(_client(p).models.list(), timeout=20)
+            ids = [m.id for m in res.data]
+            ids.sort()
+            out.append(f"── {p['name']} ({len(ids)}) ──")
+            out.extend(ids[:40])
+        except Exception as e:
+            out.append(f"── {p['name']} ── lỗi: {str(e)[:80]}")
+        try:
+            await msg.edit_text("\n".join(out)[:3900])
+        except Exception:
+            pass
+    out.append("\nCó model 'vision'/'vl'/'flash'/'maverick' thì thường xem được ảnh.")
+    out.append("Copy tên đúng vào PROVIDERS trong mani.py là xong.")
+    await msg.edit_text("\n".join(out)[:3900])
 
 
 async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -422,7 +534,6 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     async with _lock(user_id):
         stop = asyncio.Event()
         typing_task = asyncio.create_task(_typing_loop(context, msg.chat_id, stop))
-
         placeholder = None
         try:
             content_parts, need_vision, note = await build_user_content(update, context, caption)
@@ -432,24 +543,17 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             history = history[-MAX_HISTORY:]
 
             messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-            # history cũ chỉ là text (không nhét lại ảnh → nhẹ và nhanh)
             for h in history[:-1]:
                 messages.append({"role": h["role"], "content": h["content"]})
-            # lượt hiện tại có thể kèm ảnh
             if need_vision:
                 messages.append({"role": "user", "content": content_parts})
             else:
                 messages.append({"role": "user", "content": note})
 
-            models = VISION_CHAIN if need_vision else MODEL_CHAIN
-
             placeholder = await msg.reply_text("▌")
-            model_used, reply = await call_with_fallback(messages, models, placeholder)
-
-            if need_vision:
-                active_model["vision"] = model_used
-            else:
-                active_model["text"] = model_used
+            pname, mname, reply = await call_with_fallback(messages, need_vision, placeholder)
+            last_used["provider"], last_used["model"] = pname, mname
+            log.info("trả lời bằng %s/%s", pname, mname)
 
             history.append({"role": "assistant", "content": reply})
             user_histories[user_id] = history[-MAX_HISTORY:]
@@ -466,12 +570,11 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             log.exception("chat_ai lỗi")
             code = _status_code(e)
             if code == 429:
-                text = ("⚠️ Model free đang nghẽn (429) và đã thử hết fallback.\n"
-                        "Thử lại sau ít phút, hoặc thêm model khác vào MODEL_CHAIN, "
-                        "hoặc nạp credit bên OrcaRouter.")
+                text = ("⚠️ Tất cả nguồn đang nghẽn (429).\n"
+                        "Thử lại sau ít phút, hoặc bấm /test xem nguồn nào còn sống.")
             elif "vision" in str(e).lower() or "image" in str(e).lower():
-                text = ("⚠️ Model trong VISION_CHAIN không xem được ảnh.\n"
-                        "Đổi VISION_CHAIN sang model có vision (qwen-vl / gpt-4o-mini / gemini...).")
+                text = ("⚠️ Nguồn đang dùng không xem được ảnh.\n"
+                        "Bấm /test để xem nguồn nào có vision còn sống.")
             else:
                 text = f"⚠️ Lỗi: {e}"
             try:
@@ -489,8 +592,8 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("Thiếu BOT_TOKEN")
-    if not AI_KEY:
-        raise SystemExit("Thiếu AI_KEY")
+    if not PROVIDERS:
+        raise SystemExit("Không có provider nào có key")
 
     app = (
         Application.builder()
@@ -504,6 +607,8 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("model", show_model))
+    app.add_handler(CommandHandler("test", cmd_test))
+    app.add_handler(CommandHandler("models", cmd_models))
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE |
@@ -512,7 +617,8 @@ def main() -> None:
             chat_ai,
         )
     )
-    log.info("Bot Nghiaxz Dev đang chạy... model=%s", MODEL_CHAIN[0])
+    log.info("Bot Nghiaxz Dev đang chạy... nguồn: %s",
+             ", ".join(p["name"] for p in PROVIDERS))
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
