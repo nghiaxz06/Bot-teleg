@@ -13,7 +13,6 @@ import requests
 import re
 import zipfile
 import sqlite3
-import lief
 from bs4 import BeautifulSoup
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -71,25 +70,25 @@ MAX_HISTORY = 10
 MAX_REPLY_CHARS = 3800
 REQUEST_TIMEOUT = 60.0
 
-# --- CẤU HÌNH DB ---
-# Nếu mày tạo Volume trên Railway mount vào /app/data thì DB sẽ nằm ở đây
-DB_DIR = "data"
-if not os.path.exists(DB_DIR):
-    os.makedirs(DB_DIR)
-DB_PATH = os.path.join(DB_DIR, "history.db")
+# --- CẤU HÌNH ĐƯỜNG DẪN VOLUME ---
+DATA_DIR = "/data"
+UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
+DB_PATH = os.path.join(DATA_DIR, "history.db")
+
+# Tạo thư mục nếu chưa có (để tránh lỗi khi mới deploy)
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 SYSTEM_PROMPT = (
     "Mày là Chuyên gia Reverse Engineering (RE) iOS. Nhiệm vụ: hỗ trợ Nghiaxz Dev. "
     "QUY TẮC: "
     "1. TRẢ LỜI NGẮN GỌN, đi thẳng vào vấn đề. Không giảng đạo, không lải nhải lý thuyết dài dòng. "
-    "2. Nếu người dùng hỏi 'học chưa', 'hiểu chưa', 'đọc được không', hãy trả lời thẳng thắn (VD: 'Rồi, tao đọc xong rồi. Repo này chứa data tỉnh thành, không có key'). "
+    "2. Nếu người dùng hỏi 'học chưa', 'hiểu chưa', 'đọc được không', hãy trả lời thẳng thắn. "
     "3. KHÔNG BAO GIỜ nói 'Tôi là AI', 'Tôi có thể hướng dẫn bạn'. Xưng mày tao. "
     "4. Đi thẳng vào bản chất kỹ thuật."
 )
 
 _clients: Dict[str, AsyncOpenAI] = {}
 user_locks: dict = {}
-user_files: dict = {}
 
 # ─────────────────────────── DATABASE MANAGER ───────────────────────────
 
@@ -125,7 +124,6 @@ def get_history(user_id: int, limit: int = MAX_HISTORY) -> List[Dict[str, str]]:
     try:
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
-        # Lấy limit tin nhắn gần nhất (dùng subquery để lấy đúng thứ tự cũ -> mới)
         cursor.execute('''
             SELECT role, content FROM (
                 SELECT role, content, timestamp FROM chat_history 
@@ -267,7 +265,7 @@ def _fetch_github_repo(repo_url: str) -> str:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Xin chào <b>{update.effective_user.first_name}</b>! 👋\n"
-        f"Tao đã kết nối Database. Trí nhớ của tao giờ là vĩnh cửu.\n"
+        f"Tao đã kết nối Database Volume 500MB.\n"
         f"/reset - Xoá sạch trí nhớ trong DB",
         parse_mode="HTML",
     )
@@ -276,6 +274,62 @@ async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     clear_history_db(user_id)
     await update.message.reply_text("🗑️ Đã xoá sạch lịch sử trong Database. Bắt đầu lại từ đầu!")
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    doc = msg.document
+    if not doc: return
+
+    name = doc.file_name or "file"
+    user_id = update.effective_user.id
+
+    if not name.endswith((".ipa", ".apk", ".zip", ".dylib")):
+        await msg.reply_text("⚠️ Chỉ hỗ trợ file .ipa, .apk, .zip, .dylib.")
+        return
+
+    msg_wait = await msg.reply_text(f"⏳ Đang tải file `{name}` lên server (Lưu vào Volume)...")
+    
+    try:
+        f = await context.bot.get_file(doc.file_id)
+        if f.file_size > MAX_TG_DOWNLOAD:
+            await msg_wait.edit_text("❌ File quá lớn (giới hạn 30MB).")
+            return
+            
+        # SỬA ĐƯỜNG DẪN LƯU FILE VÀO /data
+        filepath = os.path.join(UPLOAD_DIR, name)
+        
+        buf = io.BytesIO()
+        await f.download_to_memory(buf)
+        with open(filepath, "wb") as file_out:
+            file_out.write(buf.getvalue())
+            
+        await msg_wait.edit_text(
+            f"✅ Đã nhận file: <code>{name}</code>\n"
+            f"Dung lượng: {len(buf.getvalue()) / 1024 / 1024:.2f} MB\n"
+            f"Lưu tại: <code>{filepath}</code>\n\n"
+            f"Gõ lệnh `/run unzip {filepath} -d {UPLOAD_DIR}/extracted` để mổ xẻ!",
+            parse_mode="HTML"
+        )
+        
+    except Exception as e:
+        await msg_wait.edit_text(f"❌ Lỗi tải file: {e}")
+
+
+async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Cú pháp: /run <lệnh_bash>")
+        return
+    cmd = " ".join(context.args)
+    msg = await update.message.reply_text(f"⚙️ Đang chạy:\n`{cmd}`", parse_mode="Markdown")
+    try:
+        res = await asyncio.to_thread(subprocess.run, cmd, shell=True, capture_output=True, text=True, timeout=60)
+        out = (res.stdout.strip() + "\n" + res.stderr.strip()).strip()
+        if not out: out = "✅ Lệnh chạy xong, không có output."
+        chunks = _split(out)
+        await msg.edit_text(f"**[OUTPUT]**\n```\n{chunks[0]}\n```", parse_mode="Markdown")
+    except Exception as e:
+        await msg.edit_text(f"❌ Lỗi: {e}")
+
 
 async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
@@ -293,17 +347,13 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     repo_data = await asyncio.to_thread(_fetch_github_repo, url)
                     caption = f"Dữ liệu Repo:\n{repo_data}\n\nYêu cầu của tao: {caption}"
 
-            # LẤY LỊCH SỬ TỪ DATABASE
             history = get_history(user_id, MAX_HISTORY)
-            
-            # Thêm câu hỏi hiện tại
             history.append({"role": "user", "content": caption})
             
             messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
             
             pname, mname, reply = await call_with_fallback(messages, placeholder)
             
-            # LƯU CẢ CÂU HỎI VÀ CÂU TRẢ LỜI VÀO DATABASE
             save_message(user_id, "user", caption)
             save_message(user_id, "assistant", reply)
 
@@ -322,10 +372,10 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception as e:
             await placeholder.edit_text(f"⚠️ Lỗi: {e}")
 
+
 def main() -> None:
     if not BOT_TOKEN: raise SystemExit("Thiếu BOT_TOKEN")
     
-    # Khởi tạo bảng Database
     init_db()
 
     app = (
@@ -339,9 +389,11 @@ def main() -> None:
     )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
+    app.add_handler(CommandHandler("run", cmd_run))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat_ai))
     
-    log.info("Bot Nghiaxz Dev DB Version đang chạy...")
+    log.info("Bot Nghiaxz Dev chạy với Volume 500MB...")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 if __name__ == "__main__":
