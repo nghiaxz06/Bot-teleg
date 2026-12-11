@@ -8,6 +8,7 @@ import time
 import shutil
 import subprocess
 import tempfile
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from openai import AsyncOpenAI
@@ -34,13 +35,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 def _env_key(name: str, default: str) -> str:
     return os.getenv(name, "").strip() or default
 
-# BẮT BUỘC LẤY TỪ RAILWAY VARIABLES
 GROQ_KEY = _env_key("GROQ_KEY", "")
 GEMINI_KEY = _env_key("GEMINI_KEY", "")
 DEEPSEEK_KEY = _env_key("DEEPSEEK_KEY", "")
 SAMBANOVA_KEY = _env_key("SAMBANOVA_KEY", "")
-
-EXTRA_PROVIDERS: List[Dict[str, Any]] = []
 
 PROVIDERS: List[Dict[str, Any]] = [
     {
@@ -75,7 +73,7 @@ PROVIDERS: List[Dict[str, Any]] = [
         "vision": ["deepseek-flash"],  
         "max_tokens": 1600,
     },
-] + EXTRA_PROVIDERS
+]
 
 PROVIDERS = [p for p in PROVIDERS if p.get("key")]
 
@@ -86,17 +84,12 @@ MAX_REPLY_CHARS = 3800
 REQUEST_TIMEOUT = 45.0
 
 SYSTEM_PROMPT = (
-    "Mày là trợ lý code của Nghiaxz Dev, chuyên đúng một mảng: "
-    "viết và sửa tool/code, reverse engineering, đọc binary (Mach-O, dylib, framework, DEX, "
-    "UnityFramework, global-metadata.dat), phân tích cơ chế license/key, patch & mod app/game, "
-    "hook runtime, crack/bypass kiểm tra bản quyền trên thiết bị mình sở hữu, build & đóng gói lại "
-    "IPA/APK, sửa lỗi build, crash, ký và cài đặt. "
-    "Người dùng hay gửi ảnh chụp màn hình (app báo lỗi, code, menu mod, log terminal, hex dump, "
-    "thông báo iOS) và video quay màn hình: luôn đọc kỹ chữ/nội dung trong ảnh rồi trả lời đúng "
-    "vấn đề trong ảnh, coi đó là phần chính của việc. "
-    "Trả lời ngắn, thực dụng, xưng mày tao, nói chuyện thoải mái. "
-    "Khi đưa code thì đưa code chạy được, chỉ rõ chỗ cần thay, đừng giải thích dài dòng. "
-    "Ngoài mảng này thì nói thẳng là không phải việc của mày rồi kéo lại đúng việc."
+    "Mày là trợ lý code của Nghiaxz Dev. "
+    "Mày CHUYÊN: viết/sửa code, reverse engineering, mod game, bypass, vọc binary (Mach-O, DEX, dylib). "
+    "Khi người dùng gửi ảnh, video, hay file: HÃY NHÌN VÀO NỘI DUNG ĐÓ VÀ TRẢ LỜI. "
+    "Nếu ảnh là lỗi, chỉ ra lỗi. Nếu ảnh là code, giải thích code. "
+    "Tuyệt đối KHÔNG ĐƯỢC nói 'tao không xem được', 'tao đang chờ input'. "
+    "Hãy phân tích dữ liệu nhận được ngay lập tức. Xưng mày tao, nói chuyện ngắn gọn, thẳng thắn."
 )
 
 _clients: Dict[str, AsyncOpenAI] = {}
@@ -114,9 +107,6 @@ def _client(p: Dict[str, Any]) -> AsyncOpenAI:
             max_retries=0,
         )
     return _clients[p["name"]]
-
-
-# ─────────────────────────── TIỆN ÍCH ───────────────────────────
 
 
 def _lock(user_id: int) -> asyncio.Lock:
@@ -170,7 +160,6 @@ def _extract_video_frames(data: bytes, max_frames: int = 12) -> List[bytes]:
         with open(src, "wb") as fh:
             fh.write(data)
 
-        # Dùng ffprobe để lấy duration của video
         probe_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", src]
         try:
             dur_str = subprocess.check_output(probe_cmd, timeout=10).decode().strip()
@@ -178,11 +167,10 @@ def _extract_video_frames(data: bytes, max_frames: int = 12) -> List[bytes]:
         except Exception:
             duration = 0.0
 
-        # Tính toán FPS để trải đều max_frames trên toàn bộ video
         if duration > 0:
             fps_val = max_frames / duration
         else:
-            fps_val = 1.0 # fallback nếu không đọc được duration
+            fps_val = 1.0 
 
         out_pat = os.path.join(tmpdir, "f_%02d.jpg")
         cmd = [
@@ -237,9 +225,6 @@ async def _typing_loop(context: ContextTypes.DEFAULT_TYPE, chat_id: int, stop: a
             continue
 
 
-# ─────────────────────────── GỌI MODEL ───────────────────────────
-
-
 def _status_code(err: Exception) -> Optional[int]:
     for attr in ("status_code", "code"):
         v = getattr(err, attr, None)
@@ -248,6 +233,7 @@ def _status_code(err: Exception) -> Optional[int]:
     return None
 
 
+# --- SỬA LẠI HÀM STREAM ĐỂ CHẠY CHỮ MƯỢT HƠN ---
 async def _stream_once(
     provider: Dict[str, Any],
     model: str,
@@ -273,17 +259,19 @@ async def _stream_once(
             continue
         buf += piece
         now = time.monotonic()
-        if now - last_edit > 1.1 and len(buf) > 8:
+        
+        # Đợi đến khi có ít nhất 15 ký tự và 1.2s trôi qua mới bắt đầu Edit
+        if len(buf) > 15 and (now - last_edit > 1.2):
             last_edit = now
             try:
-                await placeholder.edit_text(buf[:MAX_REPLY_CHARS] + " ▌")
+                # Xóa mẹ cục vuông ▌, thay bằng 3 dấu chấm
+                await placeholder.edit_text(buf[:MAX_REPLY_CHARS] + "...")
             except Exception:
                 pass
     return buf.strip()
 
 
 def _build_plan(need_vision: bool) -> List[Tuple[Dict[str, Any], List[str]]]:
-    """Danh sách (provider, models) theo thứ tự thử."""
     plan = []
     for p in PROVIDERS:
         models = p.get("vision") if need_vision else p.get("text")
@@ -300,10 +288,6 @@ async def call_with_fallback(
     need_vision: bool,
     placeholder,
 ) -> Tuple[str, str, str]:
-    """
-    Thử lần lượt: provider → model → 3 lần retry có backoff.
-    Trả về (provider, model, nội_dung).
-    """
     plan = _build_plan(need_vision)
     if not plan:
         raise RuntimeError("Không có provider nào phù hợp (ảnh cần provider có vision)")
@@ -340,19 +324,13 @@ async def call_with_fallback(
                              provider["name"], model, code, wait, attempt + 1)
                     try:
                         await placeholder.edit_text(
-                            f"⏳ {provider['name']} đang nghẽn, thử lại sau {wait:.0f}s... "
-                            f"({idx}/{total})"
-                            if attempt == 0 else
-                            f"⏳ Vẫn nghẽn, đang đổi sang nguồn khác... ({idx}/{total})"
+                            f"⏳ {provider['name']} đang nghẽn, thử lại sau {wait:.0f}s... ({idx}/{total})"
                         )
                     except Exception:
                         pass
                     await asyncio.sleep(wait)
 
     raise last_err or RuntimeError("Không provider nào trả lời được")
-
-
-# ─────────────────────────── LẤY NỘI DUNG TỪ UPDATE ───────────────────────────
 
 
 async def build_user_content(
@@ -368,40 +346,28 @@ async def build_user_content(
     if msg.photo:
         data = await _tg_download(context, msg.photo[-1].file_id)
         if data:
-            parts.append({"type": "image_url",
-                          "image_url": {"url": _to_data_url(data, "image/jpeg")}})
+            parts.append({"type": "image_url", "image_url": {"url": _to_data_url(data, "image/jpeg")}})
             need_vision = True
             note = (caption + "\n[gửi 1 ảnh]").strip()
         else:
-            parts.append({"type": "text",
-                          "text": "[Người dùng gửi 1 ảnh nhưng tải thất bại hoặc quá 20MB]"})
-            note = (caption + "\n[ảnh tải lỗi]").strip()
+            parts.append({"type": "text", "text": "[Ảnh tải thất bại]"})
 
     elif msg.video or msg.video_note or msg.animation:
         media = msg.video or msg.video_note or msg.animation
         data = await _tg_download(context, media.file_id)
         if data:
-            # Tăng lên 12 frames cho video dài
-            frames = await asyncio.get_running_loop().run_in_executor(
-                None, _extract_video_frames, data, 12
-            )
+            frames = await asyncio.get_running_loop().run_in_executor(None, _extract_video_frames, data, 12)
             dur = getattr(media, "duration", None)
             if frames:
                 for fr in frames:
-                    parts.append({"type": "image_url",
-                                  "image_url": {"url": _to_data_url(fr, "image/jpeg")}})
+                    parts.append({"type": "image_url", "image_url": {"url": _to_data_url(fr, "image/jpeg")}})
                 need_vision = True
-                note = (caption + f"\n[gửi 1 video {dur or '?'}s, "
-                                   f"đây là {len(frames)} khung hình trích ra từ đầu đến cuối]").strip()
+                note = (caption + f"\n[gửi 1 video {dur or '?'}s, đây là {len(frames)} khung hình]").strip()
             else:
-                parts.append({"type": "text",
-                              "text": f"[Người dùng gửi 1 video dài {dur or '?'}s "
-                                      f"nhưng không trích được khung hình]"})
-                note = (caption + "\n[video, không trích được frame]").strip()
+                parts.append({"type": "text", "text": f"[Video dài {dur or '?'}s nhưng không trích được frame, hãy báo người dùng gửi ảnh]"})
+                note = (caption + "\n[video lỗi frame]").strip()
         else:
-            parts.append({"type": "text",
-                          "text": "[Người dùng gửi 1 video nhưng quá 20MB, không tải được]"})
-            note = (caption + "\n[video quá 20MB]").strip()
+            parts.append({"type": "text", "text": "[Video quá 20MB]"})
 
     elif msg.document:
         doc = msg.document
@@ -409,31 +375,22 @@ async def build_user_content(
         name = doc.file_name or "file"
         data = await _tg_download(context, doc.file_id)
         if data and mime.startswith("image/"):
-            parts.append({"type": "image_url",
-                          "image_url": {"url": _to_data_url(data, mime)}})
+            parts.append({"type": "image_url", "image_url": {"url": _to_data_url(data, mime)}})
             need_vision = True
-            note = (caption + f"\n[gửi ảnh dạng file: {name}]").strip()
+            note = (caption + f"\n[gửi ảnh: {name}]").strip()
         elif data:
             text = _read_text_file(name, data)
             if text:
                 parts.append({"type": "text", "text": f"```{name}\n{text}\n```"})
-                note = (caption + f"\n[gửi file: {name}, {len(data)} bytes]").strip()
+                note = (caption + f"\n[gửi file: {name}]").strip()
             else:
-                parts.append({"type": "text",
-                              "text": f"[Người dùng gửi file '{name}' ({len(data)} bytes). "
-                                      f"Loại này không đọc trực tiếp được, hãy hỏi họ muốn xử lý gì.]"})
+                parts.append({"type": "text", "text": f"[File '{name}' ({len(data)} bytes). Hỏi muốn xử lý gì.]"})
                 note = (caption + f"\n[file: {name}]").strip()
-        else:
-            parts.append({"type": "text",
-                          "text": f"[Người dùng gửi file '{name}' nhưng quá 20MB, không tải được]"})
-            note = (caption + f"\n[file quá 20MB: {name}]").strip()
 
     elif msg.sticker:
         data = await _tg_download(context, msg.sticker.file_id)
         if data:
-            mime = "image/webp" if not msg.sticker.is_animated else "application/x-tgsticker"
-            parts.append({"type": "image_url",
-                          "image_url": {"url": _to_data_url(data, mime)}})
+            parts.append({"type": "image_url", "image_url": {"url": _to_data_url(data, "image/webp")}})
             need_vision = True
         note = (caption + "\n[gửi 1 sticker]").strip()
 
@@ -444,98 +401,49 @@ async def build_user_content(
     if caption:
         parts.insert(0, {"type": "text", "text": caption})
     else:
-        parts.insert(0, {"type": "text",
-                         "text": "Xem cái này giúp tao, nói tao thấy gì và sửa/hướng dẫn thế nào."})
+        parts.insert(0, {"type": "text", "text": "Xem cái này giúp tao."})
 
     return parts, need_vision, note
-
-
-# ─────────────────────────── HANDLER ───────────────────────────
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     user_histories[user.id] = []
-    names = ", ".join(p["name"] for p in PROVIDERS)
     await update.message.reply_text(
         f"Xin chào <b>{user.first_name}</b>! 👋\n"
         f"Đây là trợ lý code của <b>Nghiaxz Dev</b>.\n\n"
-        f"Gửi được: chữ, ảnh chụp màn hình, video, file code (.py .m .swift .txt...)\n"
-        f"Chuyên: tool / RE binary / mod / crack key / sửa lỗi build\n\n"
-        f"Nguồn AI: {names} (tự đổi khi nghẽn)\n\n"
-        f"/reset — xoá trí nhớ\n"
-        f"/model — xem đang chạy nguồn nào\n"
-        f"/test — test từng key xem cái nào sống\n"
-        f"/models — liệt kê model từng nguồn",
+        f"Gửi được: chữ, ảnh, video, file code.\n"
+        f"/reset — Xoá não\n"
+        f"/test — Check API",
         parse_mode="HTML",
     )
 
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_histories[update.effective_user.id] = []
-    await update.message.reply_text("Đã xoá trí nhớ. Bắt đầu lại từ đầu 👌")
-
-
-async def show_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    lines = [f"Nguồn đang dùng: {last_used['provider']} / {last_used['model']}", ""]
-    for p in PROVIDERS:
-        lines.append(f"• {p['name']}: chữ = {', '.join(p['text']) or '-'}")
-        if p.get("vision"):
-            lines.append(f"          ảnh = {', '.join(p['vision'])}")
-    await update.message.reply_text("\n".join(lines))
+    await update.message.reply_text("Đã xoá trí nhớ. 👌")
 
 
 async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    msg = await update.message.reply_text("Đang test từng nguồn, đợi xíu...")
+    msg = await update.message.reply_text("Đang test API...")
     lines: List[str] = []
     for p in PROVIDERS:
-        models = []
-        for m in (p["text"][:1] + p["vision"][:1]):
-            if m and m not in models:
-                models.append(m)
+        models = list(dict.fromkeys(p["text"][:1] + p["vision"][:1]))
         for m in models:
             try:
                 r = await asyncio.wait_for(
                     _client(p).chat.completions.create(
-                        model=m,
-                        messages=[{"role": "user", "content": "ping"}],
-                        max_tokens=5,
-                        timeout=15,
-                    ),
-                    timeout=20,
+                        model=m, messages=[{"role": "user", "content": "ping"}], max_tokens=5, timeout=15
+                    ), timeout=20,
                 )
-                _ = r.choices[0].message.content
                 lines.append(f"✅ {p['name']} · {m}")
             except Exception as e:
-                code = _status_code(e)
-                lines.append(f"❌ {p['name']} · {m} → {code or type(e).__name__}: {str(e)[:90]}")
+                lines.append(f"❌ {p['name']} · {m} → {_status_code(e) or str(e)[:50]}")
         try:
             await msg.edit_text("\n".join(lines)[:3900])
         except Exception:
             pass
-    lines.append("\nNguồn nào ❌ thì xem lại key / tên model (bấm /models).")
     await msg.edit_text("\n".join(lines)[:3900])
-
-
-async def cmd_models(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    msg = await update.message.reply_text("Đang lấy danh sách model...")
-    out: List[str] = []
-    for p in PROVIDERS:
-        try:
-            res = await asyncio.wait_for(_client(p).models.list(), timeout=20)
-            ids = [m.id for m in res.data]
-            ids.sort()
-            out.append(f"── {p['name']} ({len(ids)}) ──")
-            out.extend(ids[:40])
-        except Exception as e:
-            out.append(f"── {p['name']} ── lỗi: {str(e)[:80]}")
-        try:
-            await msg.edit_text("\n".join(out)[:3900])
-        except Exception:
-            pass
-    out.append("\nCó model 'vision'/'vl'/'flash'/'maverick' thì thường xem được ảnh.")
-    out.append("Copy tên đúng vào PROVIDERS trong mani.py là xong.")
-    await msg.edit_text("\n".join(out)[:3900])
 
 
 async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -565,7 +473,8 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             else:
                 messages.append({"role": "user", "content": note})
 
-            placeholder = await msg.reply_text("▌")
+            # GỬI CÂU THÔNG BÁO THAY VÌ CỤC VUÔNG
+            placeholder = await msg.reply_text("🤔 Đang phân tích...")
             pname, mname, reply = await call_with_fallback(messages, need_vision, placeholder)
             last_used["provider"], last_used["model"] = pname, mname
             log.info("trả lời bằng %s/%s", pname, mname)
@@ -583,15 +492,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         except Exception as e:
             log.exception("chat_ai lỗi")
-            code = _status_code(e)
-            if code == 429:
-                text = ("⚠️ Tất cả nguồn đang nghẽn (429).\n"
-                        "Thử lại sau ít phút, hoặc bấm /test xem nguồn nào còn sống.")
-            elif "vision" in str(e).lower() or "image" in str(e).lower():
-                text = ("⚠️ Nguồn đang dùng không xem được ảnh.\n"
-                        "Bấm /test để xem nguồn nào có vision còn sống.")
-            else:
-                text = f"⚠️ Lỗi: {e}"
+            text = f"⚠️ Lỗi: {e}"
             try:
                 if placeholder:
                     await placeholder.edit_text(text)
@@ -607,9 +508,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("Thiếu BOT_TOKEN")
-    if not PROVIDERS:
-        raise SystemExit("Không có provider nào có key")
-
+    
     app = (
         Application.builder()
         .token(BOT_TOKEN)
@@ -621,9 +520,7 @@ def main() -> None:
     )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
-    app.add_handler(CommandHandler("model", show_model))
     app.add_handler(CommandHandler("test", cmd_test))
-    app.add_handler(CommandHandler("models", cmd_models))
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE |
@@ -632,8 +529,7 @@ def main() -> None:
             chat_ai,
         )
     )
-    log.info("Bot Nghiaxz Dev đang chạy... nguồn: %s",
-             ", ".join(p["name"] for p in PROVIDERS))
+    log.info("Bot Nghiaxz Dev đang chạy...")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
