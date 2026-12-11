@@ -4,11 +4,13 @@ from openai import AsyncOpenAI
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
+# Lấy key bảo mật từ Railway Variables
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 AI_KEY = os.getenv("AI_KEY")
 
-AI_URL = "https://api.orcarouter.ai/v1" 
-MODEL = "deepseek/deepseek-v4-flash-free"
+# Cấu hình Groq với model Llama 3
+AI_URL = "https://api.groq.com/openai/v1" 
+MODEL = "llama3-8b-8192"
 
 ai_client = AsyncOpenAI(api_key=AI_KEY, base_url=AI_URL)
 user_histories = {}
@@ -41,7 +43,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         response = await ai_client.chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": "Mày là AI Nghiaxz Dev. Trả lời ngắn gọn, thân thiện, xưng mày tao."}
+                {"role": "system", "content": "Mày là AI Nghiaxz Dev. Trả lời ngắn gọn, thân thiện, xưng mày tao, nói chuyện thoải mái."}
             ] + history
         )
         
