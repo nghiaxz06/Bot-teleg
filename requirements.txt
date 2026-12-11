@@ -1,3 +1,5 @@
 python-telegram-bot
 openai
-watch-skill
+requests
+beautifulsoup4
+duckduckgo-search
