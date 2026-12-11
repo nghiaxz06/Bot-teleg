@@ -1,17 +1,3 @@
-# mani.py — Bot trợ lý code (tool / RE / mod / crack key)
-# Nhận: text, ảnh, video, file code/txt
-# Trả lời: stream (sửa tin nhắn dần) + retry 429 + fallback model
-#
-# Chạy:
-#   export BOT_TOKEN="..."
-#   export AI_KEY="..."
-#   python mani.py
-#
-# Biến môi trường tuỳ chọn:
-#   AI_URL        (mặc định https://api.orcarouter.ai/v1)
-#   MODEL_CHAIN   danh sách model text, cách nhau dấu phẩy
-#   VISION_CHAIN  danh sách model xem được ảnh, cách nhau dấu phẩy
-
 import os
 import io
 import base64
