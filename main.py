@@ -31,12 +31,10 @@ log = logging.getLogger("mani")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
-# Key nào cũng đọc được từ env trước, env trống thì dùng key nhúng bên dưới.
 def _env_key(name: str, default: str) -> str:
     return os.getenv(name, "").strip() or default
 
-
-# ĐÃ XÓA KEY NHÚNG, BẮT BUỘC LẤY TỪ RAILWAY VARIABLES
+# BẮT BUỘC LẤY TỪ RAILWAY VARIABLES
 GROQ_KEY = _env_key("GROQ_KEY", "")
 GEMINI_KEY = _env_key("GEMINI_KEY", "")
 DEEPSEEK_KEY = _env_key("DEEPSEEK_KEY", "")
@@ -163,25 +161,41 @@ async def _tg_download(context: ContextTypes.DEFAULT_TYPE, file_id: str) -> Opti
         return None
 
 
-def _extract_video_frames(data: bytes, count: int = 3) -> List[bytes]:
-    if not shutil.which("ffmpeg"):
+def _extract_video_frames(data: bytes, max_frames: int = 12) -> List[bytes]:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         return []
     tmpdir = tempfile.mkdtemp(prefix="fr_")
     try:
         src = os.path.join(tmpdir, "in.bin")
         with open(src, "wb") as fh:
             fh.write(data)
+
+        # Dùng ffprobe để lấy duration của video
+        probe_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", src]
+        try:
+            dur_str = subprocess.check_output(probe_cmd, timeout=10).decode().strip()
+            duration = float(dur_str) if dur_str else 0.0
+        except Exception:
+            duration = 0.0
+
+        # Tính toán FPS để trải đều max_frames trên toàn bộ video
+        if duration > 0:
+            fps_val = max_frames / duration
+        else:
+            fps_val = 1.0 # fallback nếu không đọc được duration
+
         out_pat = os.path.join(tmpdir, "f_%02d.jpg")
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-i", src,
-            "-vf", "fps=1/3,scale=720:-2",
-            "-frames:v", str(count),
+            "-vf", f"fps={fps_val},scale=720:-2",
+            "-frames:v", str(max_frames),
             "-q:v", "4",
             out_pat,
         ]
-        subprocess.run(cmd, timeout=45, check=False,
+        subprocess.run(cmd, timeout=60, check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        
         frames = []
         for name in sorted(os.listdir(tmpdir)):
             if name.startswith("f_") and name.endswith(".jpg"):
@@ -367,8 +381,9 @@ async def build_user_content(
         media = msg.video or msg.video_note or msg.animation
         data = await _tg_download(context, media.file_id)
         if data:
+            # Tăng lên 12 frames cho video dài
             frames = await asyncio.get_running_loop().run_in_executor(
-                None, _extract_video_frames, data, 3
+                None, _extract_video_frames, data, 12
             )
             dur = getattr(media, "duration", None)
             if frames:
@@ -377,7 +392,7 @@ async def build_user_content(
                                   "image_url": {"url": _to_data_url(fr, "image/jpeg")}})
                 need_vision = True
                 note = (caption + f"\n[gửi 1 video {dur or '?'}s, "
-                                   f"đây là {len(frames)} khung hình trích ra]").strip()
+                                   f"đây là {len(frames)} khung hình trích ra từ đầu đến cuối]").strip()
             else:
                 parts.append({"type": "text",
                               "text": f"[Người dùng gửi 1 video dài {dur or '?'}s "
