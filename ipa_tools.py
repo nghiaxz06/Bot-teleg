@@ -411,3 +411,70 @@ def inspect_ipa_structure(filepath: str) -> str:
         return "\n".join(lines)
     finally:
         shutil.rmtree(extract_dir, ignore_errors=True)
+
+
+def inspect_any_file_or_archive(filepath: str) -> str:
+    """Soi cấu trúc cho .ipa, file .zip bất kỳ (không nhất thiết có Payload/), hoặc file lẻ."""
+    if not os.path.exists(filepath):
+        return "Không tìm thấy file trên server."
+
+    lower_name = os.path.basename(filepath).lower()
+    if lower_name.endswith(".ipa"):
+        return inspect_ipa_structure(filepath)
+
+    if lower_name.endswith(".zip"):
+        extract_dir = filepath + "_zip_inspect"
+        if os.path.exists(extract_dir):
+            shutil.rmtree(extract_dir, ignore_errors=True)
+        os.makedirs(extract_dir, exist_ok=True)
+        try:
+            with zipfile.ZipFile(filepath, "r") as zf:
+                zf.extractall(extract_dir)
+            rels: List[str] = []
+            dylibs: List[str] = []
+            for root, _, files in os.walk(extract_dir):
+                for fn in sorted(files):
+                    rel = os.path.relpath(os.path.join(root, fn), extract_dir)
+                    rels.append(rel)
+                    if fn.lower().endswith(".dylib"):
+                        dylibs.append(rel)
+            lines = [
+                f"**Báo cáo soi gói ZIP:** `{os.path.basename(filepath)}`",
+                f"- Tổng số file: `{len(rels)}` | Dylib: `{len(dylibs)}`",
+            ]
+            if rels:
+                lines.append("- Danh sách file tiêu biểu: " + ", ".join(f"`{x}`" for x in rels[:15]))
+            if dylibs:
+                lines.append("- Các `.dylib` tìm thấy: " + ", ".join(f"`{x}`" for x in dylibs[:12]))
+            return "\n".join(lines)
+        except Exception as e:
+            return f"Lỗi soi file ZIP: {e}"
+        finally:
+            shutil.rmtree(extract_dir, ignore_errors=True)
+
+    size_kb = os.path.getsize(filepath) / 1024.0
+    lines = [
+        f"**Thông tin tệp:** `{os.path.basename(filepath)}` (`{size_kb:.1f} KB`)",
+    ]
+    if lower_name.endswith(".dylib"):
+        macho = inspect_macho_dependencies(filepath)
+        if macho.get("error"):
+            lines.append(f"- Mach-O: `{macho['error']}`")
+        else:
+            lines.append(f"- Archs: `{', '.join(macho.get('archs') or []) or 'N/A'}`")
+            if macho.get("suspicious_libs"):
+                lines.append("- Liên kết đáng chú ý: " + ", ".join(f"`{x}`" for x in macho["suspicious_libs"][:12]))
+    else:
+        try:
+            with open(filepath, "rb") as fh:
+                raw = fh.read(4096)
+            printable = "".join(
+                ch if 32 <= ord(ch) < 127 or ch in "\r\n\t" else "."
+                for ch in raw.decode("utf-8", errors="ignore")
+            )
+            preview = printable.strip()[:600]
+            if preview:
+                lines.append("- Xem trước nội dung:\n```\n" + preview + "\n```")
+        except Exception:
+            pass
+    return "\n".join(lines)
