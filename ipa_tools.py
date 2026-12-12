@@ -1,9 +1,10 @@
 import logging
 import os
+import plistlib
 import re
 import shutil
 import zipfile
-from typing import List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 log = logging.getLogger("ipa_tools")
 
@@ -256,3 +257,157 @@ def deep_scan_for_keys(extract_dir: str) -> str:
     if not results:
         return "Không tìm thấy file chứa keyword key/token/URL khớp."
     return "**File có chuỗi khớp từ khóa:**\n\n" + "\n".join(results)
+
+
+def _extract_ascii_hints(data: bytes, pattern: re.Pattern, limit: int = 20) -> List[str]:
+    found: List[str] = []
+    seen: Set[str] = set()
+    for raw in re.findall(rb"[ -~]{4,180}", data):
+        s = raw.decode("ascii", errors="ignore").strip()
+        if pattern.search(s) and s not in seen:
+            seen.add(s)
+            found.append(s)
+            if len(found) >= limit:
+                break
+    return found
+
+
+def inspect_app_entitlements_and_plist(app_dir: str) -> Dict[str, Any]:
+    """Đọc Info.plist và quét dấu hiệu AppGroup / auth / key trong .app."""
+    info: Dict[str, Any] = {
+        "bundle_id": None,
+        "bundle_name": None,
+        "executable": None,
+        "min_os": None,
+        "app_groups": [],
+        "key_or_auth_hints": [],
+    }
+    info_plist = os.path.join(app_dir, "Info.plist")
+    if os.path.isfile(info_plist):
+        try:
+            with open(info_plist, "rb") as fh:
+                pl = plistlib.load(fh)
+            if isinstance(pl, dict):
+                info["bundle_id"] = pl.get("CFBundleIdentifier")
+                info["bundle_name"] = pl.get("CFBundleDisplayName") or pl.get("CFBundleName")
+                info["executable"] = pl.get("CFBundleExecutable")
+                info["min_os"] = pl.get("MinimumOSVersion")
+        except Exception as e:
+            info["plist_error"] = str(e)
+
+    group_pat = re.compile(r"(group\.[A-Za-z0-9._-]+|com\.apple\.security\.application-groups)")
+    auth_pat = re.compile(r"(?i)(ipakey|license|serial|token|auth|verify|entitlement|appgroup)")
+
+    groups: Set[str] = set()
+    hints: Set[str] = set()
+
+    for root, _, files in os.walk(app_dir):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            try:
+                if os.path.getsize(fp) > 20 * 1024 * 1024:
+                    continue
+                with open(fp, "rb") as fh:
+                    blob = fh.read()
+                for g in _extract_ascii_hints(blob, group_pat, limit=15):
+                    groups.add(g)
+                for h in _extract_ascii_hints(blob, auth_pat, limit=15):
+                    if not h.startswith("_$s") and not h.startswith("$s"):
+                        hints.add(h)
+            except Exception:
+                continue
+
+    info["app_groups"] = sorted(groups)[:15]
+    info["key_or_auth_hints"] = sorted(hints)[:20]
+    return info
+
+
+def inspect_macho_dependencies(binary_path: str) -> Dict[str, Any]:
+    """Kiểm tra kiến trúc và danh sách dylib liên kết của binary bằng LIEF."""
+    import lief
+
+    summary: Dict[str, Any] = {
+        "binary": os.path.basename(binary_path),
+        "archs": [],
+        "libraries": [],
+        "suspicious_libs": [],
+        "error": None,
+    }
+    try:
+        parsed = lief.parse(binary_path)
+        if parsed is None:
+            summary["error"] = "Không parse được Mach-O."
+            return summary
+
+        slices = list(parsed) if hasattr(parsed, "__iter__") and not hasattr(parsed, "libraries") else [parsed]
+        libs: Set[str] = set()
+        archs: List[str] = []
+
+        for sl in slices:
+            hdr = getattr(sl, "header", None)
+            if hdr is not None and getattr(hdr, "cpu_type", None) is not None:
+                archs.append(str(hdr.cpu_type).split(".")[-1])
+            for lib in getattr(sl, "libraries", []) or []:
+                name = getattr(lib, "name", None) or str(lib)
+                if name:
+                    libs.add(name)
+
+        summary["archs"] = archs
+        summary["libraries"] = sorted(libs)
+        summary["suspicious_libs"] = [
+            l for l in sorted(libs)
+            if not l.startswith("/System/Library/") and not l.startswith("/usr/lib/")
+        ]
+    except Exception as e:
+        summary["error"] = str(e)
+    return summary
+
+
+def inspect_ipa_structure(filepath: str) -> str:
+    """Soi toàn cảnh tệp, plist, AppGroup và dylib trong .ipa."""
+    extract_dir, app_dir = extract_ipa(filepath)
+    if not extract_dir:
+        return app_dir
+
+    try:
+        all_files: List[str] = []
+        dylibs: List[str] = []
+        for root, _, files in os.walk(extract_dir):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                rel = os.path.relpath(fp, extract_dir)
+                all_files.append(rel)
+                if fn.endswith(".dylib"):
+                    dylibs.append(rel)
+
+        meta = inspect_app_entitlements_and_plist(app_dir)
+        binary_path = find_binary(app_dir)
+        macho = inspect_macho_dependencies(binary_path) if binary_path else {"error": "Không tìm thấy binary."}
+
+        lines = [
+            f"**Báo cáo soi tệp:** `{os.path.basename(filepath)}`",
+            f"- Tổng số file: `{len(all_files)}` | Dylib: `{len(dylibs)}`",
+            f"- App: `{meta.get('bundle_name') or 'N/A'}` | Bundle ID: `{meta.get('bundle_id') or 'N/A'}` | Exec: `{meta.get('executable') or 'N/A'}`",
+        ]
+
+        if macho.get("error"):
+            lines.append(f"- Binary: lỗi `{macho['error']}`")
+        else:
+            lines.append(f"- Binary `{macho['binary']}` | Archs: `{', '.join(macho['archs']) or 'N/A'}`")
+            if macho.get("suspicious_libs"):
+                lines.append("- Dylib ngoài hệ thống / inject: " + ", ".join(f"`{x}`" for x in macho["suspicious_libs"][:12]))
+
+        if meta.get("app_groups"):
+            lines.append("- Dấu hiệu AppGroup: " + ", ".join(f"`{g}`" for g in meta["app_groups"][:8]))
+        else:
+            lines.append("- Dấu hiệu AppGroup: không thấy chuỗi `group.*` rõ ràng.")
+
+        if dylibs:
+            lines.append("- Danh sách `.dylib` trong gói: " + ", ".join(f"`{d}`" for d in dylibs[:12]))
+
+        if meta.get("key_or_auth_hints"):
+            lines.append("- Gợi ý chuỗi auth/key/license: " + ", ".join(f"`{h}`" for h in meta["key_or_auth_hints"][:12]))
+
+        return "\n".join(lines)
+    finally:
+        shutil.rmtree(extract_dir, ignore_errors=True)
