@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import re
@@ -16,8 +15,10 @@ LANG_PATTERNS = {
     "bash_docker": r"\b(?:docker |git |pip |chmod |systemctl |railway |ffmpeg |grep )\b",
 }
 
-SYMBOL_RE = re.compile(r"\b(?:[a-zA-Z_][a-zA-Z0-9_]{2,}|[A-Z][a-zA-Z0-9_]{2,}(?:\.[a-zA-Z0-9_]+)+)\b")
-FILE_RE = re.compile(r"\b[\w./-]+\.(?:py|js|ts|tsx|jsx|c|cpp|h|hpp|swift|m|mm|go|rs|json|yml|yaml|toml|sh|dockerfile)\b", re.IGNORECASE)
+FILE_RE = re.compile(
+    r"\b[\w./-]+\.(?:py|js|ts|tsx|jsx|c|cpp|h|hpp|swift|m|mm|go|rs|json|yml|yaml|toml|sh|dockerfile)\b",
+    re.IGNORECASE,
+)
 ERROR_RE = re.compile(
     r"\b(?:ImportError|ModuleNotFoundError|SyntaxError|IndentationError|TypeError|AttributeError|"
     r"RuntimeError|KeyError|ValueError|OperationalError|TimeoutError|Exception|Traceback)\b"
@@ -29,7 +30,7 @@ PREF_RE = re.compile(
 
 
 class CodingLearner:
-    """Tự học ngữ cảnh code, thói quen, lỗi gặp phải và gợi ý bước tiếp theo."""
+    """Tự học ngữ cảnh code, thói quen, lỗi gặp phải và trả lời dự phòng từ bộ nhớ cục bộ."""
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
@@ -110,27 +111,23 @@ class CodingLearner:
         if not user_text or not self._looks_like_coding(user_text):
             return learned
 
-        # 1. Ngôn ngữ / stack
         for lang, pat in LANG_PATTERNS.items():
             if re.search(pat, user_text):
                 self.upsert_knowledge(user_id, "stack", lang, f"Đang làm việc với {lang} trong các tác vụ gần đây.", 0.4)
                 learned.append(f"stack:{lang}")
 
-        # 2. File đang chạm tới
         files = FILE_RE.findall(user_text)
         for fn in files[:6]:
             clean_fn = fn.strip("./")
             self.upsert_knowledge(user_id, "file", clean_fn, f"File thường xuất hiện khi code/debug: {clean_fn}", 0.6)
             learned.append(f"file:{clean_fn}")
 
-        # 3. Lỗi / exception đã gặp
         errors = ERROR_RE.findall(user_text)
         for err in errors[:5]:
             snippet = user_text.strip().splitlines()[-1][:180] if user_text.strip() else err
             self.upsert_knowledge(user_id, "pitfall", err, f"Từng gặp {err} — ngữ cảnh: {snippet}", 0.8)
             learned.append(f"pitfall:{err}")
 
-        # 4. Quy ước / sở thích khi viết code
         for m in PREF_RE.finditer(user_text):
             pref = m.group(1).strip(" .")
             if len(pref) >= 4:
@@ -138,7 +135,6 @@ class CodingLearner:
                 self.upsert_knowledge(user_id, "preference", key, f"Quy ước/ưu tiên của user: {pref}", 0.9)
                 learned.append(f"pref:{key}")
 
-        # 5. Tóm tắt hướng xử lý gần nhất nếu có câu trả lời hữu ích
         if assistant_reply and len(assistant_reply) > 40:
             first_line = next((ln.strip("-*# ") for ln in assistant_reply.splitlines() if ln.strip()), "")[:180]
             if first_line:
@@ -191,4 +187,84 @@ class CodingLearner:
         lines.append(
             "- Khi hỗ trợ code, hãy chủ động đưa thêm mục **Gợi ý tiếp theo** (cách tối ưu, điểm dễ lỗi/crash, hoặc bước test nhanh) phù hợp bối cảnh trên."
         )
+        return "\n".join(lines)
+
+    def build_offline_brain_reply(
+        self,
+        user_id: int,
+        user_query: str,
+        user_memories: Optional[List[Dict[str, Any]]] = None,
+        app_notes: Optional[List[str]] = None,
+        recent_history: Optional[List[Dict[str, str]]] = None,
+        ipa_context: str = "",
+    ) -> str:
+        """Trả lời dựa trên trí nhớ & kiến thức code đã học khi mọi key AI đều hết token/lỗi."""
+        q = (user_query or "").strip()
+        q_lower = q.lower()
+        tokens = {w for w in re.findall(r"[a-zA-Z0-9_./-]{3,}", q_lower)}
+
+        grouped = self.get_top_knowledge(user_id, limit_per_kind=6)
+        mems = user_memories or []
+        notes = app_notes or []
+        hist = recent_history or []
+
+        def _score(txt: str) -> int:
+            t_low = (txt or "").lower()
+            return sum(1 for tok in tokens if tok in t_low)
+
+        lines: List[str] = [
+            "**Chế độ dự phòng (Bộ não riêng / Offline)** — *Tất cả key AI đang hết token hoặc gặp lỗi, bot trả lời từ dữ liệu đã lưu:*",
+            "",
+            f"**Câu hỏi / yêu cầu:** {q[:300] or '(không có text)'}",
+        ]
+
+        matched_mems = sorted(mems, key=lambda m: _score(m.get("content", "")), reverse=True)
+        top_mems = [m for m in matched_mems if _score(m.get("content", "")) > 0][:4] or mems[:3]
+        if top_mems:
+            lines.append("\n**Trí nhớ riêng liên quan:**")
+            for m in top_mems:
+                lines.append(f"- `#{m['id']}` [{m['category']}]: {m['content']}")
+
+        if notes:
+            lines.append("\n**Ghi chú cho file/app đang giữ:**")
+            for n in notes[:4]:
+                lines.append(f"- {n}")
+
+        learned_hits: List[str] = []
+        for kind in ("preference", "file", "pitfall", "stack", "last_solution"):
+            for item in grouped.get(kind, []):
+                blob = f"{item['topic']} {item['detail']}"
+                if _score(blob) > 0 or kind in ("preference", "pitfall"):
+                    learned_hits.append(f"- [{kind}] `{item['topic']}`: {item['detail']}")
+        if learned_hits:
+            lines.append("\n**Kiến thức code đã tự học:**")
+            lines.extend(learned_hits[:6])
+
+        if ipa_context:
+            ipa_first_lines = [ln.strip() for ln in ipa_context.splitlines() if ln.strip()][:5]
+            if ipa_first_lines:
+                lines.append("\n**Tóm tắt file IPA đang mở:**")
+                for ln in ipa_first_lines:
+                    lines.append(f"- {ln}")
+
+        user_msgs = [h["content"] for h in hist if h.get("role") == "user" and h.get("content") != q][-2:]
+        if user_msgs:
+            lines.append("\n**Mạch trao đổi gần đây:**")
+            for um in user_msgs:
+                lines.append(f"- {um[:180]}")
+
+        suggestions: List[str] = []
+        if any(k in q_lower for k in ("importerror", "modulenotfounderror", "import", "crashed", "crash")):
+            suggestions.append("Kiểm tra tên hàm/class được import có tồn tại đúng trong file module cùng thư mục và xem dòng traceback đầu tiên.")
+        if any(k in q_lower for k in ("appgroup", "dylib", "ipa", "menu", "patch", "entitlement")):
+            suggestions.append("Đối chiếu `Info.plist`, danh sách `.dylib` inject, đường dẫn `@rpath`/`@executable_path` và quyền `AppGroup` trước khi đóng gói lại `.ipa`.")
+        if any(k in q_lower for k in ("key", "token", "quota", "429", "402", "hỏng")):
+            suggestions.append("Dùng `/clear_dead` nếu chỉ bị cooldown tạm thời, hoặc cập nhật lại key AI / `CLOUDFLARE_KEY` trên môi trường deploy.")
+        if not suggestions:
+            suggestions.append("Ghi rõ tên file, hàm hoặc lỗi cụ thể để bot lưu thêm vào bộ nhớ cho lần tra cứu sau.")
+
+        lines.append("\n**Gợi ý bước tiếp theo:**")
+        for s in suggestions:
+            lines.append(f"- {s}")
+
         return "\n".join(lines)
