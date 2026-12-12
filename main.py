@@ -24,6 +24,7 @@ from telegram.ext import (
     filters,
 )
 
+from coding_learner import CodingLearner
 from ipa_tools import (
     auto_patch_and_repack,
     cleanup_upload_dir,
@@ -126,6 +127,7 @@ DB_PATH = os.path.join(DATA_DIR, "history.db")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 memory_store = BotMemoryStore(DB_PATH)
+coding_learner = CodingLearner(DB_PATH)
 
 BASE_SYSTEM_PROMPT = (
     "You are 'The General', a technical assistant for software, binary analysis, web/link inspection, "
@@ -501,7 +503,9 @@ async def _build_user_messages(user_id: int, base_sys: str, user_content: Any, r
 
     app_key = os.path.basename(user_files[user_id]) if user_files.get(user_id) else None
     mem_ctx = await asyncio.to_thread(memory_store.build_memory_context, user_id, app_key)
-    sys_prompt = base_sys + (f"\n\n{mem_ctx}" if mem_ctx else "")
+    coding_ctx = await asyncio.to_thread(coding_learner.build_coding_prompt_context, user_id)
+    extra_parts = [p for p in (mem_ctx, coding_ctx) if p]
+    sys_prompt = base_sys + ("\n\n" + "\n\n".join(extra_parts) if extra_parts else "")
     history = await asyncio.to_thread(memory_store.get_history, user_id, MAX_HISTORY)
     return [{"role": "system", "content": sys_prompt}] + history + [{"role": "user", "content": user_content}]
 
@@ -560,7 +564,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}*.\n"
         "Gửi ảnh, video dài, link hoặc file `.ipa`/`.dylib` để phân tích.\n"
-        "Dùng `/skills`, `/remember`, `/memories`, `/forget`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
+        "Dùng `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
         parse_mode="Markdown",
     )
 
@@ -637,6 +641,24 @@ async def cmd_forget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     count = await asyncio.to_thread(memory_store.forget_memory, uid, target)
     await update.message.reply_text(f"Đã xóa `{count}` mục khớp `{target}`.", parse_mode="Markdown")
+
+
+async def cmd_coding_ctx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    uid = update.effective_user.id
+    grouped = await asyncio.to_thread(coding_learner.get_top_knowledge, uid, 6)
+    if not grouped:
+        await update.message.reply_text(
+            "Bot chưa ghi nhận dữ liệu code nào. Hãy dán đoạn code, file hoặc lỗi anh đang làm để bot tự học."
+        )
+        return
+    lines = ["**Những gì bot đã tự học từ code của anh:**\n"]
+    for kind, items in grouped.items():
+        lines.append(f"**{kind}:**")
+        for it in items:
+            lines.append(f"- `{it['topic']}` (x{it['hits']}): {it['detail']}")
+    await _reply_md(update.message, "\n".join(lines))
 
 
 async def cmd_clear_dead(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -826,6 +848,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             _, _, reply = await call_with_fallback(messages, True, placeholder)
             await asyncio.to_thread(memory_store.save_message, user_id, "user", note)
             await asyncio.to_thread(memory_store.save_message, user_id, "assistant", reply)
+            await asyncio.to_thread(coding_learner.learn_from_turn, user_id, raw_caption, reply)
             chunks = _split(reply)
             await _edit_md(placeholder, chunks[0])
             for c in chunks[1:]:
@@ -860,6 +883,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             _, _, reply = await call_with_fallback(messages, False, placeholder)
             await asyncio.to_thread(memory_store.save_message, user_id, "user", prompt_text)
             await asyncio.to_thread(memory_store.save_message, user_id, "assistant", reply)
+            await asyncio.to_thread(coding_learner.learn_from_turn, user_id, prompt_text, reply)
 
             chunks = _split(reply)
             await _edit_md(placeholder, chunks[0])
@@ -875,7 +899,7 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     cmd = update.message.text.split()[0]
     await update.message.reply_text(
         f"Lệnh `{cmd}` không tồn tại.\n"
-        "Các lệnh hỗ trợ: `/start`, `/skills`, `/remember`, `/memories`, `/forget`, `/geo`, `/cf`, `/clear_dead`, `/reset`, `/run`.",
+        "Các lệnh hỗ trợ: `/start`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/geo`, `/cf`, `/clear_dead`, `/reset`, `/run`.",
         parse_mode="Markdown",
     )
 
@@ -955,6 +979,7 @@ def main() -> None:
     app.add_handler(CommandHandler("remember", cmd_remember))
     app.add_handler(CommandHandler("memories", cmd_memories))
     app.add_handler(CommandHandler("forget", cmd_forget))
+    app.add_handler(CommandHandler("coding_ctx", cmd_coding_ctx))
     app.add_handler(CommandHandler("geo", cmd_geo))
     app.add_handler(CommandHandler("cf", cmd_cf))
     app.add_handler(CommandHandler("clear_dead", cmd_clear_dead))
