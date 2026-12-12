@@ -63,7 +63,7 @@ ADMIN_IDS: Set[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
 PROVIDERS: List[Dict[str, Any]] = [
     {
         "name": "groq",
-        "base": "https://api.groq.com/openai/v1",
+        "base": "[https://api.groq.com/openai/v1](https://api.groq.com/openai/v1)",
         "key": GROQ_KEY,
         "text": [
             os.getenv("GROQ_TEXT_MODEL", "openai/gpt-oss-120b").strip(),
@@ -77,7 +77,7 @@ PROVIDERS: List[Dict[str, Any]] = [
     },
     {
         "name": "sambanova",
-        "base": "https://api.sambanova.ai/v1",
+        "base": "[https://api.sambanova.ai/v1](https://api.sambanova.ai/v1)",
         "key": SAMBANOVA_KEY,
         "text": [os.getenv("SAMBANOVA_TEXT_MODEL", "Meta-Llama-3.3-70B-Instruct").strip()],
         "vision": [],
@@ -86,7 +86,7 @@ PROVIDERS: List[Dict[str, Any]] = [
     },
     {
         "name": "deepseek",
-        "base": "https://api.deepseek.com",
+        "base": "[https://api.deepseek.com](https://api.deepseek.com)",
         "key": DEEPSEEK_KEY,
         "text": [os.getenv("DEEPSEEK_TEXT_MODEL", "deepseek-chat").strip()],
         "vision": [],
@@ -95,7 +95,7 @@ PROVIDERS: List[Dict[str, Any]] = [
     },
     {
         "name": "gemini",
-        "base": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "base": "[https://generativelanguage.googleapis.com/v1beta/openai/](https://generativelanguage.googleapis.com/v1beta/openai/)",
         "key": GEMINI_KEY,
         "text": [
             os.getenv("GEMINI_TEXT_MODEL", "gemini-3.8-flash").strip(),
@@ -414,7 +414,7 @@ def _sync_fetch_url(url: str) -> str:
         pass
 
     try:
-        res = requests.get(f"https://r.jina.ai/{url}", timeout=18)
+        res = requests.get(f"[https://r.jina.ai/](https://r.jina.ai/){url}", timeout=18)
         if res.status_code == 200 and res.text.strip():
             return res.text.strip()[:16000]
     except Exception:
@@ -429,11 +429,11 @@ def _fetch_github_repo(repo_url: str) -> str:
             return "URL GitHub không hợp lệ."
         owner, repo = match.groups()
         repo = repo.replace(".git", "")
-        meta = requests.get(f"https://api.github.com/repos/{owner}/{repo}", timeout=10)
+        meta = requests.get(f"[https://api.github.com/repos/](https://api.github.com/repos/){owner}/{repo}", timeout=10)
         if meta.status_code != 200:
             return _sync_fetch_url(repo_url)
 
-        branch_data = requests.get(f"https://api.github.com/repos/{owner}/{repo}/branches", timeout=10).json()
+        branch_data = requests.get(f"[https://api.github.com/repos/](https://api.github.com/repos/){owner}/{repo}/branches", timeout=10).json()
         default_branch = "main"
         if isinstance(branch_data, list):
             branch_names = [b["name"] for b in branch_data if "name" in b]
@@ -446,7 +446,7 @@ def _fetch_github_repo(repo_url: str) -> str:
 
         tree = (
             requests.get(
-                f"https://api.github.com/repos/{owner}/{repo}/git/trees/{default_branch}?recursive=1",
+                f"[https://api.github.com/repos/](https://api.github.com/repos/){owner}/{repo}/git/trees/{default_branch}?recursive=1",
                 timeout=10,
             )
             .json()
@@ -462,7 +462,7 @@ def _fetch_github_repo(repo_url: str) -> str:
         repo_content = f"**Repo: {owner}/{repo}**\n\n"
         for f in files[:6]:
             file_res = requests.get(
-                f"https://raw.githubusercontent.com/{owner}/{repo}/{default_branch}/{f['path']}",
+                f"[https://raw.githubusercontent.com/](https://raw.githubusercontent.com/){owner}/{repo}/{default_branch}/{f['path']}",
                 timeout=10,
             )
             if file_res.status_code == 200:
@@ -510,12 +510,32 @@ async def _build_user_messages(user_id: int, base_sys: str, user_content: Any, r
     return [{"role": "system", "content": sys_prompt}] + history + [{"role": "user", "content": user_content}]
 
 
+async def _fallback_brain_answer(
+    user_id: int,
+    raw_query: str,
+    ipa_context: str = "",
+) -> str:
+    mems = await asyncio.to_thread(memory_store.list_memories, user_id, 20)
+    app_key = os.path.basename(user_files[user_id]) if user_files.get(user_id) else ""
+    app_notes = await asyncio.to_thread(memory_store.get_app_notes, user_id, app_key, 6) if app_key else []
+    hist = await asyncio.to_thread(memory_store.get_history, user_id, MAX_HISTORY)
+    return await asyncio.to_thread(
+        coding_learner.build_offline_brain_reply,
+        user_id,
+        raw_query,
+        mems,
+        app_notes,
+        hist,
+        ipa_context,
+    )
+
+
 async def call_mapbox_geocode(query: str, limit: int = 3) -> str:
     if not MAPBOX_KEY:
         return "Chưa cấu hình MAPBOX_KEY."
     client = _get_http_client()
     resp = await client.get(
-        "https://api.mapbox.com/search/geocode/v6/forward",
+        "[https://api.mapbox.com/search/geocode/v6/forward](https://api.mapbox.com/search/geocode/v6/forward)",
         params={"q": query, "access_token": MAPBOX_KEY, "limit": limit, "language": "vi"},
         timeout=15.0,
     )
@@ -540,7 +560,7 @@ async def call_mapbox_geocode(query: str, limit: int = 3) -> str:
 async def call_cloudflare_ai(prompt: str, model: str = CLOUDFLARE_AI_MODEL) -> str:
     if not CLOUDFLARE_KEY or not CLOUDFLARE_ACCOUNT_ID:
         return "Cần cấu hình cả `CLOUDFLARE_KEY` và `CLOUDFLARE_ACCOUNT_ID`."
-    url = f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/run/{model}"
+    url = f"[https://api.cloudflare.com/client/v4/accounts/](https://api.cloudflare.com/client/v4/accounts/){CLOUDFLARE_ACCOUNT_ID}/ai/run/{model}"
     client = _get_http_client()
     resp = await client.post(
         url,
@@ -831,6 +851,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     async with _lock(user_id):
         placeholder = await msg.reply_text("Đang đọc link & phân tích ảnh/video...")
+        ipa_ctx = ""
         try:
             prompt_text = raw_caption or "Hãy phân tích chi tiết ảnh/video này (và nội dung link nếu có)."
             enriched_text = await _enrich_with_links(prompt_text)
@@ -854,7 +875,15 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             for c in chunks[1:]:
                 await _reply_md(msg, c)
         except Exception as e:
-            await _edit_md(placeholder, f"Lỗi: {e}")
+            log.warning("Media AI fallback failed, switching to local brain: %s", e)
+            offline_reply = await _fallback_brain_answer(user_id, note, ipa_ctx)
+            await asyncio.to_thread(memory_store.save_message, user_id, "user", note)
+            await asyncio.to_thread(memory_store.save_message, user_id, "assistant", offline_reply[:2000])
+            await asyncio.to_thread(coding_learner.learn_from_turn, user_id, raw_caption, offline_reply)
+            chunks = _split(offline_reply)
+            await _edit_md(placeholder, chunks[0])
+            for c in chunks[1:]:
+                await _reply_md(msg, c)
 
 
 async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -866,6 +895,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     async with _lock(user_id):
         placeholder = await msg.reply_text("Đang xử lý...")
+        ipa_ctx = ""
         try:
             has_url = bool(URL_PATTERN.search(prompt_text))
             if has_url:
@@ -890,7 +920,15 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             for c in chunks[1:]:
                 await _reply_md(msg, c)
         except Exception as e:
-            await _edit_md(placeholder, f"Lỗi: {e}")
+            log.warning("AI fallback failed, switching to local brain: %s", e)
+            offline_reply = await _fallback_brain_answer(user_id, prompt_text, ipa_ctx)
+            await asyncio.to_thread(memory_store.save_message, user_id, "user", prompt_text)
+            await asyncio.to_thread(memory_store.save_message, user_id, "assistant", offline_reply[:2000])
+            await asyncio.to_thread(coding_learner.learn_from_turn, user_id, prompt_text, offline_reply)
+            chunks = _split(offline_reply)
+            await _edit_md(placeholder, chunks[0])
+            for c in chunks[1:]:
+                await _reply_md(msg, c)
 
 
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
