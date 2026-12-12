@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import io
+import json
 import logging
 import os
 import re
@@ -30,6 +31,7 @@ from ipa_tools import (
     cleanup_upload_dir,
     deep_scan_for_keys,
     extract_ipa,
+    get_ipa_workspace_dir,
     inspect_any_file_or_archive,
     inspect_ipa_structure,
     list_workspace_files,
@@ -60,6 +62,12 @@ MAPBOX_KEY = os.getenv("MAPBOX_KEY", "").strip()
 CLOUDFLARE_KEY = os.getenv("CLOUDFLARE_KEY", "").strip()
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
 CLOUDFLARE_AI_MODEL = os.getenv("CLOUDFLARE_AI_MODEL", "@cf/meta/llama-3.1-8b-instruct").strip()
+
+# Môi trường macOS runner (GitHub Actions macOS)
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+MACOS_REPO = os.getenv("MACOS_REPO", "").strip()  # dạng "owner/repo"
+MACOS_WORKFLOW = os.getenv("MACOS_WORKFLOW", "macos_build.yml").strip()
+MACOS_REF = os.getenv("MACOS_REF", "main").strip()
 
 OWNER_ID = 5817201591
 
@@ -113,7 +121,7 @@ PROVIDERS: List[Dict[str, Any]] = [
         "text": ["deepseek-v4.1-flash", "hy4flash-free"],
         "vision": ["deepseek-v4.1-flash", "hy4flash-free"],
         "max_tokens": 3500,
-        "timeout": 25.0,
+        "timeout": 30.0,
     },
     {
         "name": "groq",
@@ -173,6 +181,7 @@ MAX_UPLOAD_DIR_BYTES = MAX_UPLOAD_DIR_MB * 1024 * 1024
 MAX_HISTORY = 6
 MAX_REPLY_CHARS = 3800
 MODEL_COOLDOWN_SEC = 120.0
+MAX_AGENT_STEPS = 8
 URL_PATTERN = re.compile(r"https?://[^\s<>\"')\]]+")
 
 SUPPORTED_DOC_EXTS = (
@@ -212,6 +221,29 @@ BASE_SYSTEM_PROMPT = (
     "Không tự bịa thẻ tool call kiểu <|DSML|...>. "
     "Không dùng heading kiểu # hoặc ##; chỉ dùng **in đậm** và ```code``` khi cần."
 )
+
+AGENT_SYSTEM_PROMPT = """Bạn là Autonomous Engineering Agent của anh Nghĩa trên server Telegram.
+Bạn có thể thực thi công cụ THẬT trên file đang chọn, workspace và môi trường macOS runner để mổ file, phân tích, chỉnh sửa, build và đóng gói lại `.ipa` / `.dylib`.
+
+Ở MỖI BƯỚC, bạn PHẢI trả về DUY NHẤT 1 JSON object hợp lệ (không thêm văn bản ngoài JSON, không dùng <|DSML|>):
+1) Khi cần chạy tool:
+{"thought": "lý do ngắn gọn", "tool": "<tên_tool>", "args": { ... }}
+
+2) Khi đã hoàn tất nhiệm vụ và sẵn sàng báo cáo cho anh Nghĩa:
+{"thought": "đã xong", "final": "tóm tắt ngắn gọn kết quả đã làm"}
+
+Danh sách tool hợp lệ:
+- "unpack": Giải nén file đang chọn vào workspace. args: {}
+- "list_files": Liệt kê file trong workspace. args: {"ext": ".dylib hoặc rỗng"}
+- "search_text": Tìm chuỗi ASCII trong workspace. args: {"keyword": "từ khóa"}
+- "read_file": Đọc nội dung text/hex preview 1 file trong workspace. args: {"rel_path": "đường dẫn tương đối", "mode": "text|hex"}
+- "write_text_file": Ghi đè nội dung text vào 1 file trong workspace. args: {"rel_path": "đường dẫn tương đối", "content": "nội dung mới"}
+- "patch_hex": Thay thế chuỗi hex trên file binary/dylib trong workspace. args: {"rel_path": "đường dẫn tương đối", "old_hex": "...", "new_hex": "..."}
+- "auto_patch_ipa": Giải nén, tự động patch các hàm kiểm tra license/vip trên Mach-O ARM64 bằng LIEF và đóng gói lại `.ipa`. args: {"keywords": ["isvip", "checklicense"]}
+- "pack_ipa": Đóng gói workspace hiện tại thành file `.ipa` mới để gửi cho anh Nghĩa. args: {}
+- "macos_build": Kích hoạt workflow build trên môi trường macOS (GitHub Actions macOS runner). args: {"target": "dylib|ipa|ios-tweak", "note": "ghi chú build"}
+- "shell": Chạy lệnh bash ngắn trong thư mục workspace (tối đa 30s). args: {"cmd": "lệnh bash"}
+"""
 
 SKILL_PROMPTS = {
     "frida": "\n[MODE]: Trả lời gọn, viết snippet Frida JavaScript hook sát yêu cầu.",
@@ -332,6 +364,71 @@ def _set_cooldown(pname: str, model: str, sec: float = MODEL_COOLDOWN_SEC) -> No
     _cooldown_until[(pname, model)] = time.monotonic() + sec
 
 
+def _macos_env_summary() -> str:
+    configured = bool(GITHUB_TOKEN and MACOS_REPO)
+    return (
+        f"**Trạng thái môi trường macOS:**\n"
+        f"- Runner backend: GitHub Actions (`macos-latest` / `macos-14`)\n"
+        f"- Repo: `{MACOS_REPO or 'Chưa cấu hình MACOS_REPO'}`\n"
+        f"- Workflow: `{MACOS_WORKFLOW}` | Ref: `{MACOS_REF}`\n"
+        f"- GITHUB_TOKEN: `{'Đã cấu hình' if GITHUB_TOKEN else 'Thiếu'}`\n"
+        f"- Sẵn sàng trigger build thật: `{'Có' if configured else 'Chưa (cần thêm GITHUB_TOKEN & MACOS_REPO trên Railway)'}`"
+    )
+
+
+def _trigger_macos_workflow_sync(target: str = "dylib", note: str = "") -> str:
+    if not GITHUB_TOKEN or not MACOS_REPO:
+        return (
+            "Chưa đủ biến môi trường macOS (`GITHUB_TOKEN`, `MACOS_REPO`) trên Railway để kích hoạt runner macOS thật. "
+            "Anh có thể thêm 2 biến này trên Railway và tạo workflow `.github/workflows/" + MACOS_WORKFLOW + "`."
+        )
+    url = f"https://api.github.com/repos/{MACOS_REPO}/actions/workflows/{MACOS_WORKFLOW}/dispatches"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    payload = {
+        "ref": MACOS_REF,
+        "inputs": {
+            "target": target,
+            "note": note[:200],
+        },
+    }
+    try:
+        res = requests.post(url, headers=headers, json=payload, timeout=15)
+        if res.status_code in (200, 201, 204):
+            return f"Đã gửi lệnh chạy workflow macOS (`{MACOS_WORKFLOW}`, target=`{target}`) trên `{MACOS_REPO}`."
+        return f"Lỗi gọi GitHub Actions macOS ({res.status_code}): {res.text[:250]}"
+    except Exception as e:
+        return f"Lỗi kết nối GitHub Actions macOS: {e}"
+
+
+def _list_macos_runs_sync(limit: int = 5) -> str:
+    if not GITHUB_TOKEN or not MACOS_REPO:
+        return _macos_env_summary()
+    url = f"https://api.github.com/repos/{MACOS_REPO}/actions/runs?per_page={limit}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+    }
+    try:
+        res = requests.get(url, headers=headers, timeout=15)
+        if res.status_code != 200:
+            return f"Không lấy được danh sách run macOS ({res.status_code}): {res.text[:200]}"
+        runs = (res.json() or {}).get("workflow_runs") or []
+        if not runs:
+            return "Chưa có lần chạy workflow macOS nào."
+        lines = [f"**Các lần chạy macOS gần nhất (`{MACOS_REPO}`):**\n"]
+        for r in runs:
+            lines.append(
+                f"- #{r.get('run_number')} `{r.get('name')}`: status=`{r.get('status')}`, conclusion=`{r.get('conclusion')}`"
+            )
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Lỗi đọc run macOS: {e}"
+
+
 async def _stream_once(provider: Dict[str, Any], model: str, messages: list, placeholder: Any) -> str:
     buf = ""
     last_edit = time.monotonic()
@@ -363,6 +460,45 @@ async def _stream_once(provider: Dict[str, Any], model: str, messages: list, pla
         return buf.strip()
 
     return await asyncio.wait_for(_consume(), timeout=per_timeout)
+
+
+async def _complete_once_json(messages: list) -> str:
+    if not PROVIDERS:
+        raise RuntimeError("Chưa cấu hình provider AI nào.")
+    errors: List[str] = []
+    for provider in PROVIDERS:
+        pname = provider["name"]
+        models = [m for m in (provider.get("text") or []) if m]
+        for model in models:
+            if _is_on_cooldown(pname, model):
+                continue
+            try:
+                client = _client(provider)
+                per_timeout = float(provider.get("timeout", 25.0))
+                resp = await asyncio.wait_for(
+                    client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        stream=False,
+                        temperature=0.2,
+                        max_tokens=1800,
+                    ),
+                    timeout=per_timeout,
+                )
+                content = (resp.choices[0].message.content or "").strip()
+                if content:
+                    return content
+            except Exception as e:
+                err_str = str(e)
+                errors.append(f"{pname}/{model}: {err_str[:120]}")
+                lower = err_str.lower()
+                if any(k in lower for k in ("decommissioned", "not found", "404")):
+                    _set_cooldown(pname, model, 3600.0)
+                elif any(k in lower for k in ("quota", "rate limit", "429", "insufficient balance", "402")):
+                    _set_cooldown(pname, model, 180.0)
+                else:
+                    _set_cooldown(pname, model, 30.0)
+    raise RuntimeError("Agent không gọi được model nào: " + " | ".join(errors[-3:]))
 
 
 async def call_with_fallback(messages: list, need_vision: bool, placeholder: Any) -> Tuple[str, str, str]:
@@ -399,6 +535,196 @@ async def call_with_fallback(messages: list, need_vision: bool, placeholder: Any
     raise RuntimeError(
         f"Tất cả provider đều lỗi hoặc hết quota. {detail}" if detail else "Tất cả provider đều lỗi hoặc hết quota."
     )
+
+
+def _extract_json_obj(raw: str) -> Optional[Dict[str, Any]]:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip(), flags=re.IGNORECASE)
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if match:
+        try:
+            obj = json.loads(match.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return None
+
+
+def _exec_agent_tool_sync(
+    user_id: int,
+    tool_name: str,
+    args: Dict[str, Any],
+    produced_files: List[str],
+) -> str:
+    fp = user_files.get(user_id)
+
+    if tool_name == "unpack":
+        if not fp or not os.path.exists(fp):
+            return "Lỗi: Người dùng chưa gửi tệp nào."
+        _, info = unpack_ipa_workspace(fp)
+        return info
+
+    if tool_name == "list_files":
+        if not fp or not os.path.exists(fp):
+            return "Lỗi: Chưa có tệp nào đang chọn."
+        return list_workspace_files(fp, str(args.get("ext", "")))
+
+    if tool_name == "search_text":
+        if not fp or not os.path.exists(fp):
+            return "Lỗi: Chưa có tệp nào đang chọn."
+        return search_in_workspace(fp, str(args.get("keyword", "")))
+
+    if tool_name == "read_file":
+        if not fp or not os.path.exists(fp):
+            return "Lỗi: Chưa có tệp nào đang chọn."
+        ws_dir = get_ipa_workspace_dir(fp)
+        if not os.path.isdir(ws_dir):
+            unpack_ipa_workspace(fp)
+        rel = str(args.get("rel_path", "")).lstrip("/\\")
+        target = os.path.abspath(os.path.join(ws_dir, rel))
+        if not target.startswith(os.path.abspath(ws_dir) + os.sep) or not os.path.isfile(target):
+            return f"Lỗi: Không tìm thấy `{rel}` trong workspace."
+        mode = str(args.get("mode", "text")).lower()
+        with open(target, "rb") as fh:
+            blob = fh.read(6000)
+        if mode == "hex":
+            return f"Hex đầu file `{rel}` ({len(blob)} bytes):\n{blob[:512].hex()}"
+        return blob.decode("utf-8", errors="replace")[:4500]
+
+    if tool_name == "write_text_file":
+        if not fp or not os.path.exists(fp):
+            return "Lỗi: Chưa có tệp nào đang chọn."
+        ws_dir = get_ipa_workspace_dir(fp)
+        if not os.path.isdir(ws_dir):
+            unpack_ipa_workspace(fp)
+        rel = str(args.get("rel_path", "")).lstrip("/\\")
+        target = os.path.abspath(os.path.join(ws_dir, rel))
+        if not target.startswith(os.path.abspath(ws_dir) + os.sep):
+            return "Lỗi: Đường dẫn ngoài workspace."
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        content = str(args.get("content", ""))
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return f"Đã ghi `{len(content)}` ký tự vào `{rel}`."
+
+    if tool_name == "patch_hex":
+        if not fp or not os.path.exists(fp):
+            return "Lỗi: Chưa có tệp nào đang chọn."
+        return patch_workspace_hex_or_file(
+            fp,
+            str(args.get("rel_path", "")),
+            str(args.get("old_hex", "")),
+            str(args.get("new_hex", "")),
+        )
+
+    if tool_name == "auto_patch_ipa":
+        if not fp or not os.path.exists(fp) or not fp.lower().endswith(".ipa"):
+            return "Lỗi: Cần tệp `.ipa` hợp lệ để auto_patch_ipa."
+        kws = args.get("keywords")
+        kw_list = [str(k) for k in kws] if isinstance(kws, list) and kws else None
+        msg_log, out_path = auto_patch_and_repack(
+            fp, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, MAX_UPLOAD_DIR_MB, keywords=kw_list
+        )
+        if out_path and os.path.exists(out_path):
+            produced_files.append(out_path)
+        return msg_log
+
+    if tool_name == "pack_ipa":
+        if not fp or not os.path.exists(fp):
+            return "Lỗi: Chưa có tệp nào đang chọn."
+        ok, info, out_path = pack_workspace_to_ipa(fp, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES)
+        if ok and out_path and os.path.exists(out_path):
+            produced_files.append(out_path)
+        return info
+
+    if tool_name == "macos_build":
+        return _trigger_macos_workflow_sync(
+            target=str(args.get("target", "dylib")),
+            note=str(args.get("note", "")),
+        )
+
+    if tool_name == "shell":
+        cmd = str(args.get("cmd", "")).strip()
+        if not cmd:
+            return "Lỗi: Lệnh bash rỗng."
+        work_cwd = get_ipa_workspace_dir(fp) if (fp and os.path.isdir(get_ipa_workspace_dir(fp))) else UPLOAD_DIR
+        res = subprocess.run(cmd, shell=True, cwd=work_cwd, capture_output=True, text=True, timeout=30)
+        out = (res.stdout.strip() + "\n" + res.stderr.strip()).strip() or "(không có output)"
+        return out[:3500]
+
+    return f"Tool `{tool_name}` không tồn tại."
+
+
+async def run_agent_task(
+    user_id: int,
+    goal: str,
+    status_msg: Any,
+) -> Tuple[str, List[str]]:
+    active_fp = user_files.get(user_id)
+    file_hint = (
+        f"Tệp đang chọn của user: `{os.path.basename(active_fp)}` (đường dẫn: `{active_fp}`)"
+        if active_fp and os.path.exists(active_fp)
+        else "Hiện user chưa chọn tệp nào."
+    )
+    macos_hint = f"macOS runner configured: {bool(GITHUB_TOKEN and MACOS_REPO)} (repo={MACOS_REPO or 'none'})"
+    mem_ctx = await asyncio.to_thread(
+        memory_store.build_memory_context,
+        user_id,
+        os.path.basename(active_fp) if active_fp else None,
+    )
+    sys_msg = AGENT_SYSTEM_PROMPT + f"\n\n[TRẠNG THÁI HIỆN TẠI]: {file_hint} | {macos_hint}"
+    if mem_ctx:
+        sys_msg += f"\n\n{mem_ctx}"
+
+    agent_messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": sys_msg},
+        {"role": "user", "content": goal},
+    ]
+    produced_files: List[str] = []
+    trace_lines: List[str] = []
+
+    for step in range(1, MAX_AGENT_STEPS + 1):
+        await _edit_md(status_msg, f"**[AGENT]** Đang suy nghĩ bước `{step}/{MAX_AGENT_STEPS}`...")
+        raw_resp = await _complete_once_json(agent_messages)
+        parsed = _extract_json_obj(raw_resp)
+        if not parsed:
+            clean_fallback = _clean_tg_markdown(raw_resp)
+            return clean_fallback or "Agent kết thúc.", produced_files
+
+        if "final" in parsed:
+            final_text = _clean_tg_markdown(str(parsed.get("final", "")))
+            if trace_lines:
+                summary_steps = "\n".join(trace_lines)
+                return f"**Các bước Agent đã thực thi:**\n{summary_steps}\n\n**Kết quả:**\n{final_text}", produced_files
+            return final_text, produced_files
+
+        tool_name = str(parsed.get("tool", "")).strip()
+        args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
+        thought = str(parsed.get("thought", "")).strip()
+
+        await _edit_md(
+            status_msg,
+            f"**[AGENT Bước {step}/{MAX_AGENT_STEPS}]** Chạy `{tool_name}`...\n_{thought}_",
+        )
+        tool_out = await asyncio.to_thread(_exec_agent_tool_sync, user_id, tool_name, args, produced_files)
+        trace_lines.append(f"{step}. `{tool_name}` -> {tool_out.splitlines()[0][:100]}")
+
+        agent_messages.append({"role": "assistant", "content": raw_resp})
+        agent_messages.append(
+            {
+                "role": "user",
+                "content": f"[OBSERVATION từ `{tool_name}`]:\n{tool_out}\n\nHãy quyết định bước tiếp theo hoặc trả về `final`.",
+            }
+        )
+
+    summary_steps = "\n".join(trace_lines)
+    return f"**Agent đã đạt giới hạn {MAX_AGENT_STEPS} bước:**\n{summary_steps}", produced_files
 
 
 def _to_data_url(data: bytes, mime: str) -> str:
@@ -699,10 +1025,72 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}* (Chủ nhân / Admin).\n"
-        "Gửi ảnh, video, link hoặc tệp `.ipa`/`.zip` để mổ, sửa và đóng gói lại.\n"
-        "Lệnh: `/ipa`, `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
+        "Gửi tệp `.ipa`/`.zip`, ảnh, video hoặc link để xử lý.\n"
+        "Lệnh: `/agent`, `/macos`, `/ipa`, `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
+
+
+async def cmd_macos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or not await _ensure_admin(update, reply_deny=True):
+        return
+    args = context.args or []
+    sub = args[0].lower() if args else "status"
+
+    if sub == "status":
+        await _reply_md(update.message, _macos_env_summary())
+    elif sub == "runs":
+        out = await asyncio.to_thread(_list_macos_runs_sync)
+        await _reply_md(update.message, out)
+    elif sub == "build":
+        target = args[1] if len(args) > 1 else "dylib"
+        note = " ".join(args[2:]) if len(args) > 2 else ""
+        wait_msg = await update.message.reply_text(f"Đang gửi lệnh build macOS (`{target}`)...")
+        out = await asyncio.to_thread(_trigger_macos_workflow_sync, target, note)
+        await _edit_md(wait_msg, out)
+    else:
+        await update.message.reply_text(
+            "**Lệnh môi trường macOS:**\n"
+            "- `/macos status` — kiểm tra cấu hình macOS runner\n"
+            "- `/macos runs` — xem các lần chạy workflow macOS gần nhất\n"
+            "- `/macos build [dylib|ipa|ios-tweak] [ghi_chú]` — kích hoạt build trên macOS runner",
+            parse_mode="Markdown",
+        )
+
+
+async def cmd_agent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or not await _ensure_admin(update, reply_deny=True):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "Cú pháp: `/agent <mục_tiêu>`\n"
+            "Ví dụ: `/agent mổ file đang chọn, tìm chỗ check key/license, sửa rồi đóng gói lại ipa xuất cho anh`",
+            parse_mode="Markdown",
+        )
+        return
+    uid = update.effective_user.id
+    goal = " ".join(context.args).strip()
+    async with _lock(uid):
+        status_msg = await update.message.reply_text("**[AGENT]** Đang khởi chạy...")
+        try:
+            report, files_out = await run_agent_task(uid, goal, status_msg)
+            chunks = _split(_clean_tg_markdown(report))
+            await _edit_md(status_msg, chunks[0])
+            for c in chunks[1:]:
+                await _reply_md(update.message, c)
+            for out_fp in files_out:
+                if os.path.exists(out_fp):
+                    with open(out_fp, "rb") as fh:
+                        await context.bot.send_document(
+                            chat_id=update.message.chat_id,
+                            document=fh,
+                            filename=os.path.basename(out_fp),
+                            caption="File xuất ra từ Agent.",
+                        )
+            await asyncio.to_thread(memory_store.save_message, uid, "user", f"[Agent]: {goal}")
+            await asyncio.to_thread(memory_store.save_message, uid, "assistant", report[:2000])
+        except Exception as e:
+            await _edit_md(status_msg, f"Lỗi Agent: {e}")
 
 
 async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -965,13 +1353,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         kept = _register_user_file(user_id, filepath)
         await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[File uploaded]: {name}")
         keyboard = [
+            [InlineKeyboardButton("Chạy Agent mổ & xử lý file", callback_data="action_agent")],
             [InlineKeyboardButton("Soi cấu trúc tệp", callback_data="action_inspect")],
-            [InlineKeyboardButton("Mổ & Đóng gói lại IPA", callback_data="action_patch")],
+            [InlineKeyboardButton("Auto Patch & Xuất IPA", callback_data="action_patch")],
             [InlineKeyboardButton("Quét tìm Key/URL", callback_data="action_scan")],
             [InlineKeyboardButton("Hủy tệp hiện tại", callback_data="action_cancel")],
         ]
         await msg_wait.edit_text(
-            f"Đã nhận `{name}` (đang giữ `{len(kept)}` tệp, gõ `/files` hoặc `/ipa` để thao tác). Chọn thao tác:",
+            f"Đã nhận `{name}` (đang giữ `{len(kept)}` tệp, dùng `/agent <yêu_cầu>`, `/macos` hoặc `/ipa`). Chọn thao tác:",
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown",
         )
@@ -1017,7 +1406,32 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     app_key = os.path.basename(filepath)
 
-    if action == "action_inspect":
+    if action == "action_agent":
+        async with _lock(user_id):
+            await query.edit_message_text("**[AGENT]** Đang tự mổ file và phân tích...")
+            try:
+                goal = (
+                    "Hãy giải nén tệp đang chọn vào workspace, liệt kê các file quan trọng, "
+                    "tìm các chuỗi/hàm liên quan đến license/key/auth và báo cáo chi tiết cấu trúc cho anh Nghĩa."
+                )
+                report, files_out = await run_agent_task(user_id, goal, query.message)
+                chunks = _split(_clean_tg_markdown(report))
+                await _edit_md(query.message, chunks[0])
+                for c in chunks[1:]:
+                    await _reply_md(query.message, c)
+                for out_fp in files_out:
+                    if os.path.exists(out_fp):
+                        with open(out_fp, "rb") as fh:
+                            await context.bot.send_document(
+                                chat_id=query.message.chat_id,
+                                document=fh,
+                                filename=os.path.basename(out_fp),
+                                caption="File xuất ra từ Agent.",
+                            )
+            except Exception as e:
+                await query.message.reply_text(f"Lỗi Agent: {e}")
+
+    elif action == "action_inspect":
         await query.edit_message_text("Đang soi cấu trúc tệp...")
         try:
             report = await asyncio.to_thread(inspect_any_file_or_archive, filepath)
@@ -1031,7 +1445,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     elif action == "action_patch":
         if not filepath.lower().endswith(".ipa"):
-            await query.message.reply_text("Mổ & đóng gói lại IPA chỉ áp dụng cho file `.ipa`.")
+            await query.message.reply_text("Auto Patch IPA chỉ áp dụng cho file `.ipa`.")
             return
         await query.edit_message_text("Đang mổ, patch binary và đóng gói lại IPA...")
         try:
@@ -1216,7 +1630,7 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     cmd = update.message.text.split()[0]
     await update.message.reply_text(
         f"Lệnh `{cmd}` không tồn tại.\n"
-        "Lệnh hỗ trợ: `/ipa`, `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
+        "Lệnh hỗ trợ: `/agent`, `/macos`, `/ipa`, `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
 
@@ -1293,6 +1707,8 @@ def main() -> None:
     )
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("macos", cmd_macos))
+    app.add_handler(CommandHandler("agent", cmd_agent))
     app.add_handler(CommandHandler("ipa", cmd_ipa))
     app.add_handler(CommandHandler("files", cmd_files))
     app.add_handler(CommandHandler("skills", cmd_skills))
