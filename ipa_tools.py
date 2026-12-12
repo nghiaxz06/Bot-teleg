@@ -410,4 +410,4 @@ def inspect_ipa_structure(filepath: str) -> str:
 
         return "\n".join(lines)
     finally:
-        shutil.rmtree(extract_dir, ignore_errors=True) 
+        shutil.rmtree(extract_dir, ignore_errors=True)
