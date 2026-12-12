@@ -30,6 +30,7 @@ from ipa_tools import (
     cleanup_upload_dir,
     deep_scan_for_keys,
     extract_ipa,
+    inspect_any_file_or_archive,
     inspect_ipa_structure,
 )
 from memory_tools import BotMemoryStore, extract_explicit_memory_phrases
@@ -117,10 +118,32 @@ PROVIDERS = [p for p in PROVIDERS if p.get("key")]
 MAX_TG_DOWNLOAD = 50 * 1024 * 1024
 MAX_UPLOAD_DIR_MB = max(10, int(os.getenv("MAX_UPLOAD_DIR_MB", "500")))
 MAX_UPLOAD_DIR_BYTES = MAX_UPLOAD_DIR_MB * 1024 * 1024
-MAX_HISTORY = 10
+MAX_HISTORY = 6
 MAX_REPLY_CHARS = 3800
 MODEL_COOLDOWN_SEC = 120.0
 URL_PATTERN = re.compile(r"https?://[^\s<>\"')\]]+")
+
+SUPPORTED_DOC_EXTS = (
+    ".ipa",
+    ".apk",
+    ".zip",
+    ".dylib",
+    ".deb",
+    ".3105",
+    ".plist",
+    ".json",
+    ".txt",
+    ".log",
+    ".py",
+    ".x",
+    ".xm",
+    ".m",
+    ".mm",
+    ".h",
+    ".c",
+    ".cpp",
+    ".sh",
+)
 
 DATA_DIR = os.getenv("DATA_DIR", "/data")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
@@ -132,18 +155,16 @@ coding_learner = CodingLearner(DB_PATH)
 theos_sim = TheosTerminalSimulator(DATA_DIR)
 
 BASE_SYSTEM_PROMPT = (
-    "You are 'The General', a technical assistant for software, binary analysis, web/link inspection, "
-    "and visual/video analysis.\n"
-    "Respond clearly and directly in Vietnamese.\n"
-    "Format responses cleanly using Markdown: bold key terms, use triple backticks with language tags for code, "
-    "and use concise lists for procedures."
+    "Bạn là trợ lý kỹ thuật của anh Nghĩa trên Telegram. "
+    "Trả lời tự nhiên, ngắn gọn, đi thẳng vào vấn đề, không lan man hay lặp lại ý cũ nếu người dùng đã chuyển ý. "
+    "Không dùng heading kiểu # hoặc ##; chỉ dùng **in đậm** và ```code``` khi cần."
 )
 
 SKILL_PROMPTS = {
-    "frida": "\n[MODE]: Write concise, working Frida JavaScript hooks and instrumentation snippets.",
-    "theos": "\n[MODE]: Write Theos/Logos tweaks, Makefiles, and plist filters for iOS.",
-    "lief": "\n[MODE]: Write Python scripts using LIEF to inspect and patch Mach-O/ELF binaries.",
-    "exploit": "\n[MODE]: Analyze binary protections, anti-debug checks, and runtime verification flows.",
+    "frida": "\n[MODE]: Trả lời gọn, viết snippet Frida JavaScript hook sát yêu cầu.",
+    "theos": "\n[MODE]: Trả lời gọn, viết code Theos/Logos, Makefile và control chuẩn xác.",
+    "lief": "\n[MODE]: Trả lời gọn, viết script Python dùng LIEF phân tích/patch Mach-O.",
+    "exploit": "\n[MODE]: Trả lời gọn, phân tích bảo vệ binary, anti-debug và luồng kiểm tra.",
 }
 
 _http_client: Optional[httpx.AsyncClient] = None
@@ -152,6 +173,7 @@ _cooldown_until: Dict[Tuple[str, str], float] = {}
 user_locks: Dict[int, asyncio.Lock] = {}
 user_skills: Dict[int, str] = {}
 user_files: Dict[int, str] = {}
+user_files_list: Dict[int, List[str]] = {}
 
 
 def _get_http_client() -> httpx.AsyncClient:
@@ -182,6 +204,28 @@ def _lock(user_id: int) -> asyncio.Lock:
     return user_locks[user_id]
 
 
+def _register_user_file(user_id: int, filepath: str, max_keep: int = 10) -> List[str]:
+    items = [p for p in user_files_list.get(user_id, []) if p != filepath and os.path.exists(p)]
+    items.append(filepath)
+    while len(items) > max_keep:
+        old = items.pop(0)
+        if old != user_files.get(user_id) and os.path.exists(old):
+            try:
+                os.remove(old)
+            except Exception:
+                pass
+    user_files_list[user_id] = items
+    user_files[user_id] = filepath
+    return items
+
+
+def _clean_tg_markdown(text: str) -> str:
+    cleaned = re.sub(r"^\s*---+\s*$", "", text or "", flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*#{1,6}\s*(.+)$", r"**\1**", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def _split(text: str, size: int = MAX_REPLY_CHARS) -> List[str]:
     if len(text) <= size:
         return [text] if text else [""]
@@ -202,7 +246,7 @@ def _split(text: str, size: int = MAX_REPLY_CHARS) -> List[str]:
 
 
 async def _edit_md(msg_obj: Any, text: str) -> None:
-    snippet = text[:4000]
+    snippet = _clean_tg_markdown(text)[:4000]
     try:
         await msg_obj.edit_text(snippet, parse_mode="Markdown")
     except Exception:
@@ -213,7 +257,7 @@ async def _edit_md(msg_obj: Any, text: str) -> None:
 
 
 async def _reply_md(msg_obj: Any, text: str) -> None:
-    for chunk in _split(text):
+    for chunk in _split(_clean_tg_markdown(text)):
         try:
             await msg_obj.reply_text(chunk, parse_mode="Markdown")
         except Exception:
@@ -586,10 +630,39 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}*.\n"
-        "Gửi ảnh, video dài, link hoặc file `.ipa`/`.dylib` để phân tích.\n"
-        "Dùng `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
+        "Gửi ảnh, video, link hoặc nhiều tệp đính kèm để xử lý.\n"
+        "Lệnh: `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
         parse_mode="Markdown",
     )
+
+
+async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    uid = update.effective_user.id
+    items = [p for p in user_files_list.get(uid, []) if os.path.exists(p)]
+    user_files_list[uid] = items
+    if not items:
+        await update.message.reply_text("Hiện chưa có tệp nào trong phiên. Gửi tệp đính kèm để thêm.")
+        return
+
+    if context.args and context.args[0].isdigit():
+        idx = int(context.args[0]) - 1
+        if 0 <= idx < len(items):
+            user_files[uid] = items[idx]
+            await update.message.reply_text(
+                f"Đã chuyển tệp làm việc sang `#{idx + 1}`: `{os.path.basename(items[idx])}`",
+                parse_mode="Markdown",
+            )
+            return
+
+    active = user_files.get(uid)
+    lines = ["**Danh sách tệp trong phiên (gõ `/files <stt>` để chọn tệp chính):**\n"]
+    for i, fp in enumerate(items, start=1):
+        mark = " *(đang chọn)*" if fp == active else ""
+        sz_kb = os.path.getsize(fp) / 1024.0
+        lines.append(f"{i}. `{os.path.basename(fp)}` (`{sz_kb:.1f} KB`){mark}")
+    await _reply_md(update.message, "\n".join(lines))
 
 
 async def cmd_skills(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -727,32 +800,43 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     doc = msg.document
     name = os.path.basename(doc.file_name or "file")
     user_id = update.effective_user.id
-    if not name.endswith((".ipa", ".apk", ".zip", ".dylib")):
-        await msg.reply_text("Chỉ hỗ trợ `.ipa`, `.apk`, `.zip`, `.dylib`.", parse_mode="Markdown")
+    if not name.lower().endswith(SUPPORTED_DOC_EXTS):
+        await msg.reply_text(
+            "Định dạng chưa hỗ trợ. Hỗ trợ: `.ipa`, `.apk`, `.zip`, `.dylib`, `.deb`, `.3105`, `.plist`, `.json`, `.txt`, `.py`, `.x`, `.xm`, `.m`, `.h`, `.c`, `.cpp`, `.sh`.",
+            parse_mode="Markdown",
+        )
+        return
+
+    if doc.file_size and doc.file_size > MAX_TG_DOWNLOAD:
+        sz_mb = doc.file_size / (1024 * 1024)
+        await msg.reply_text(
+            f"Tệp `{name}` nặng `{sz_mb:.1f} MB`, vượt giới hạn tải trực tiếp `50 MB` của Telegram Bot API.",
+            parse_mode="Markdown",
+        )
         return
 
     msg_wait = await msg.reply_text(f"Đang tải `{name}`...", parse_mode="Markdown")
     try:
         f = await context.bot.get_file(doc.file_id)
         if f.file_size and f.file_size > MAX_TG_DOWNLOAD:
-            await msg_wait.edit_text("File vượt quá giới hạn 50MB.")
+            await msg_wait.edit_text("Tệp vượt quá giới hạn 50MB của Telegram Bot API.")
             return
-        filepath = os.path.join(UPLOAD_DIR, f"{user_id}_{name}")
+        filepath = os.path.join(UPLOAD_DIR, f"{user_id}_{int(time.time())}_{name}")
         buf = io.BytesIO()
         await f.download_to_memory(buf)
         with open(filepath, "wb") as file_out:
             file_out.write(buf.getvalue())
         await asyncio.to_thread(cleanup_upload_dir, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, filepath)
-        user_files[user_id] = filepath
+        kept = _register_user_file(user_id, filepath)
         await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[File uploaded]: {name}")
         keyboard = [
-            [InlineKeyboardButton("Soi cấu trúc & Dylib", callback_data="action_inspect")],
+            [InlineKeyboardButton("Soi cấu trúc tệp", callback_data="action_inspect")],
             [InlineKeyboardButton("Auto Patch & Xuất IPA", callback_data="action_patch")],
             [InlineKeyboardButton("Quét tìm Key/URL", callback_data="action_scan")],
-            [InlineKeyboardButton("Hủy", callback_data="action_cancel")],
+            [InlineKeyboardButton("Hủy tệp hiện tại", callback_data="action_cancel")],
         ]
         await msg_wait.edit_text(
-            f"Đã nhận `{name}`. Chọn thao tác:",
+            f"Đã nhận `{name}` (đang giữ `{len(kept)}` tệp, gõ `/files` để xem/đổi tệp). Chọn thao tác:",
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown",
         )
@@ -771,9 +855,22 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     if action == "action_cancel":
         if filepath and os.path.exists(filepath):
-            os.remove(filepath)
-        user_files.pop(user_id, None)
-        await query.edit_message_text("Đã hủy.")
+            try:
+                os.remove(filepath)
+            except Exception:
+                pass
+        if user_id in user_files_list and filepath:
+            user_files_list[user_id] = [p for p in user_files_list[user_id] if p != filepath]
+        remain = [p for p in user_files_list.get(user_id, []) if os.path.exists(p)]
+        if remain:
+            user_files[user_id] = remain[-1]
+            await query.edit_message_text(
+                f"Đã bỏ tệp cũ, đang chọn `{os.path.basename(remain[-1])}`.",
+                parse_mode="Markdown",
+            )
+        else:
+            user_files.pop(user_id, None)
+            await query.edit_message_text("Đã hủy.")
         return
 
     if not filepath or not os.path.exists(filepath):
@@ -783,18 +880,21 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     app_key = os.path.basename(filepath)
 
     if action == "action_inspect":
-        await query.edit_message_text("Đang soi cấu trúc tệp, plist và dylib...")
+        await query.edit_message_text("Đang soi cấu trúc tệp...")
         try:
-            report = await asyncio.to_thread(inspect_ipa_structure, filepath)
+            report = await asyncio.to_thread(inspect_any_file_or_archive, filepath)
             first_line = report.splitlines()[1] if len(report.splitlines()) > 1 else report[:200]
-            await asyncio.to_thread(memory_store.add_app_note, user_id, app_key, f"Đã soi cấu trúc: {first_line}")
-            await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[Inspect IPA]: {app_key}")
+            await asyncio.to_thread(memory_store.add_app_note, user_id, app_key, f"Đã soi: {first_line}")
+            await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[Inspect file]: {app_key}")
             await asyncio.to_thread(memory_store.save_message, user_id, "assistant", report[:2000])
             await _reply_md(query.message, report)
         except Exception as e:
             await query.message.reply_text(f"Lỗi soi cấu trúc: {e}")
 
     elif action == "action_patch":
+        if not filepath.lower().endswith(".ipa"):
+            await query.message.reply_text("Auto Patch IPA chỉ áp dụng cho file `.ipa`.")
+            return
         await query.edit_message_text("Đang patch binary và đóng gói IPA...")
         try:
             msg_log, out_path = await asyncio.to_thread(
@@ -821,6 +921,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await query.message.reply_text(f"Lỗi patch: {e}")
 
     elif action == "action_scan":
+        if not filepath.lower().endswith(".ipa"):
+            await query.message.reply_text("Quét sâu IPA chỉ áp dụng cho file `.ipa`.")
+            return
         await query.edit_message_text("Đang giải nén và quét...")
         try:
             extract_dir, err_or_app = await asyncio.to_thread(extract_ipa, filepath)
@@ -863,7 +966,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 sec_str = f"{actual_dur:.0f}s" if actual_dur > 0 else f"{dur_hint or '?'}s"
                 note = f"{raw_caption}\n[video dài {sec_str}, trích {len(frames)} frames]".strip()
             else:
-                await msg.reply_text("Không trích được frame từ video (kiểm tra ffmpeg hoặc file video).")
+                await msg.reply_text("Không trích được frame từ video.")
                 return
 
     if not need_vision or not image_urls:
@@ -871,15 +974,15 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     async with _lock(user_id):
-        placeholder = await msg.reply_text("Đang đọc link & phân tích ảnh/video...")
+        placeholder = await msg.reply_text("Đang phân tích...")
         ipa_ctx = ""
         try:
-            prompt_text = raw_caption or "Hãy phân tích chi tiết ảnh/video này (và nội dung link nếu có)."
+            prompt_text = raw_caption or "Phân tích gọn nội dung ảnh/video này."
             enriched_text = await _enrich_with_links(prompt_text)
             active_ipa = user_files.get(user_id)
-            if active_ipa and os.path.exists(active_ipa):
+            if active_ipa and os.path.exists(active_ipa) and active_ipa.lower().endswith(".ipa"):
                 ipa_ctx = await asyncio.to_thread(inspect_ipa_structure, active_ipa)
-                enriched_text = f"{enriched_text}\n\n[Ngữ cảnh tệp IPA đang mở]:\n{ipa_ctx}"
+                enriched_text = f"{enriched_text}\n\n[Ngữ cảnh tệp IPA đang chọn]:\n{ipa_ctx}"
 
             parts: List[Dict[str, Any]] = [{"type": "text", "text": enriched_text}]
             for url_img in image_urls:
@@ -891,7 +994,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await asyncio.to_thread(memory_store.save_message, user_id, "user", note)
             await asyncio.to_thread(memory_store.save_message, user_id, "assistant", reply)
             await asyncio.to_thread(coding_learner.learn_from_turn, user_id, raw_caption, reply)
-            chunks = _split(reply)
+            chunks = _split(_clean_tg_markdown(reply))
             await _edit_md(placeholder, chunks[0])
             for c in chunks[1:]:
                 await _reply_md(msg, c)
@@ -901,7 +1004,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await asyncio.to_thread(memory_store.save_message, user_id, "user", note)
             await asyncio.to_thread(memory_store.save_message, user_id, "assistant", offline_reply[:2000])
             await asyncio.to_thread(coding_learner.learn_from_turn, user_id, raw_caption, offline_reply)
-            chunks = _split(offline_reply)
+            chunks = _split(_clean_tg_markdown(offline_reply))
             await _edit_md(placeholder, chunks[0])
             for c in chunks[1:]:
                 await _reply_md(msg, c)
@@ -929,13 +1032,13 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
             has_url = bool(URL_PATTERN.search(prompt_text))
             if has_url:
-                await _edit_md(placeholder, "Đang mở và đọc link...")
+                await _edit_md(placeholder, "Đang đọc link...")
             enriched = await _enrich_with_links(prompt_text)
 
-            active_ipa = user_files.get(user_id)
-            if active_ipa and os.path.exists(active_ipa):
-                ipa_ctx = await asyncio.to_thread(inspect_ipa_structure, active_ipa)
-                enriched = f"{enriched}\n\n[Ngữ cảnh tệp IPA đang mở]:\n{ipa_ctx}"
+            active_file = user_files.get(user_id)
+            if active_file and os.path.exists(active_file) and active_file.lower().endswith(".ipa"):
+                ipa_ctx = await asyncio.to_thread(inspect_ipa_structure, active_file)
+                enriched = f"{enriched}\n\n[Ngữ cảnh tệp IPA đang chọn]:\n{ipa_ctx}"
 
             final_prompt = BASE_SYSTEM_PROMPT + SKILL_PROMPTS.get(user_skills.get(user_id, ""), "")
             messages = await _build_user_messages(user_id, final_prompt, enriched, raw_text=prompt_text)
@@ -945,7 +1048,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await asyncio.to_thread(memory_store.save_message, user_id, "assistant", reply)
             await asyncio.to_thread(coding_learner.learn_from_turn, user_id, prompt_text, reply)
 
-            chunks = _split(reply)
+            chunks = _split(_clean_tg_markdown(reply))
             await _edit_md(placeholder, chunks[0])
             for c in chunks[1:]:
                 await _reply_md(msg, c)
@@ -955,7 +1058,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await asyncio.to_thread(memory_store.save_message, user_id, "user", prompt_text)
             await asyncio.to_thread(memory_store.save_message, user_id, "assistant", offline_reply[:2000])
             await asyncio.to_thread(coding_learner.learn_from_turn, user_id, prompt_text, offline_reply)
-            chunks = _split(offline_reply)
+            chunks = _split(_clean_tg_markdown(offline_reply))
             await _edit_md(placeholder, chunks[0])
             for c in chunks[1:]:
                 await _reply_md(msg, c)
@@ -967,7 +1070,7 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     cmd = update.message.text.split()[0]
     await update.message.reply_text(
         f"Lệnh `{cmd}` không tồn tại.\n"
-        "Các lệnh hỗ trợ: `/start`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/reset`, `/run`.",
+        "Lệnh hỗ trợ: `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
         parse_mode="Markdown",
     )
 
@@ -1017,7 +1120,7 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         res = await asyncio.to_thread(subprocess.run, cmd, shell=True, capture_output=True, text=True, timeout=60)
         out = (res.stdout.strip() + "\n" + res.stderr.strip()).strip() or "Lệnh hoàn tất (không có output)."
-        chunks = _split(out, size=3500)
+        chunks = _split(_clean_tg_markdown(out), size=3500)
         await _edit_md(msg, f"**[OUTPUT]**\n```bash\n{chunks[0]}\n```")
         for c in chunks[1:]:
             await _reply_md(update.message, f"```bash\n{c}\n```")
@@ -1043,6 +1146,7 @@ def main() -> None:
     )
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("files", cmd_files))
     app.add_handler(CommandHandler("skills", cmd_skills))
     app.add_handler(CommandHandler("remember", cmd_remember))
     app.add_handler(CommandHandler("memories", cmd_memories))
