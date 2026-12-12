@@ -5,7 +5,6 @@ import logging
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import time
@@ -30,7 +29,9 @@ from ipa_tools import (
     cleanup_upload_dir,
     deep_scan_for_keys,
     extract_ipa,
+    inspect_ipa_structure,
 )
+from memory_tools import BotMemoryStore, extract_explicit_memory_phrases
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("mani")
@@ -124,6 +125,8 @@ UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
 DB_PATH = os.path.join(DATA_DIR, "history.db")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+memory_store = BotMemoryStore(DB_PATH)
+
 BASE_SYSTEM_PROMPT = (
     "You are 'The General', a technical assistant for software, binary analysis, web/link inspection, "
     "and visual/video analysis.\n"
@@ -153,78 +156,6 @@ def _get_http_client() -> httpx.AsyncClient:
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=30, keepalive_expiry=30.0)
         _http_client = httpx.AsyncClient(limits=limits, timeout=25.0)
     return _http_client
-
-
-def init_db() -> None:
-    conn = sqlite3.connect(DB_PATH, timeout=10)
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS chat_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                role TEXT,
-                content TEXT,
-                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def save_message(user_id: int, role: str, content: str) -> None:
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=10)
-        try:
-            cursor = conn.cursor()
-            cursor.execute(
-                "INSERT INTO chat_history (user_id, role, content) VALUES (?, ?, ?)",
-                (user_id, role, content),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-    except Exception as e:
-        log.warning("save_message error: %s", e)
-
-
-def get_history(user_id: int, limit: int = MAX_HISTORY) -> List[Dict[str, str]]:
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=10)
-        try:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                SELECT role, content FROM (
-                    SELECT role, content, id FROM chat_history
-                    WHERE user_id = ? ORDER BY id DESC LIMIT ?
-                ) ORDER BY id ASC
-                """,
-                (user_id, limit),
-            )
-            rows = cursor.fetchall()
-            return [{"role": row[0], "content": row[1]} for row in rows]
-        finally:
-            conn.close()
-    except Exception as e:
-        log.warning("get_history error: %s", e)
-        return []
-
-
-def clear_history_db(user_id: int) -> None:
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=10)
-        try:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM chat_history WHERE user_id = ?", (user_id,))
-            conn.commit()
-        finally:
-            conn.close()
-    except Exception as e:
-        log.warning("clear_history_db error: %s", e)
 
 
 def _client(provider: Dict[str, Any]) -> AsyncOpenAI:
@@ -564,6 +495,17 @@ async def _enrich_with_links(text: str, max_urls: int = 3) -> str:
     return enriched
 
 
+async def _build_user_messages(user_id: int, base_sys: str, user_content: Any, raw_text: str = "") -> List[Dict[str, Any]]:
+    for phrase in extract_explicit_memory_phrases(raw_text):
+        await asyncio.to_thread(memory_store.add_memory, user_id, phrase, "auto")
+
+    app_key = os.path.basename(user_files[user_id]) if user_files.get(user_id) else None
+    mem_ctx = await asyncio.to_thread(memory_store.build_memory_context, user_id, app_key)
+    sys_prompt = base_sys + (f"\n\n{mem_ctx}" if mem_ctx else "")
+    history = await asyncio.to_thread(memory_store.get_history, user_id, MAX_HISTORY)
+    return [{"role": "system", "content": sys_prompt}] + history + [{"role": "user", "content": user_content}]
+
+
 async def call_mapbox_geocode(query: str, limit: int = 3) -> str:
     if not MAPBOX_KEY:
         return "Chưa cấu hình MAPBOX_KEY."
@@ -618,7 +560,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}*.\n"
         "Gửi ảnh, video dài, link hoặc file `.ipa`/`.dylib` để phân tích.\n"
-        "Dùng `/skills`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
+        "Dùng `/skills`, `/remember`, `/memories`, `/forget`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
         parse_mode="Markdown",
     )
 
@@ -652,6 +594,51 @@ async def skill_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await query.edit_message_text(f"Đã bật chế độ *{skill_name.upper()}*.", parse_mode="Markdown")
 
 
+async def cmd_remember(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    if not context.args:
+        await update.message.reply_text("Cú pháp: `/remember <nội dung cần nhớ>`", parse_mode="Markdown")
+        return
+    uid = update.effective_user.id
+    content = " ".join(context.args).strip()
+    ok, mem_id = await asyncio.to_thread(memory_store.add_memory, uid, content, "manual")
+    if ok:
+        await update.message.reply_text(f"Đã lưu trí nhớ `#{mem_id}`: {content}", parse_mode="Markdown")
+    else:
+        await update.message.reply_text("Không lưu được trí nhớ rỗng.")
+
+
+async def cmd_memories(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    uid = update.effective_user.id
+    items = await asyncio.to_thread(memory_store.list_memories, uid, 25)
+    if not items:
+        await update.message.reply_text("Chưa có trí nhớ nào được lưu. Dùng `/remember <nội dung>` để thêm.", parse_mode="Markdown")
+        return
+    lines = ["**Trí nhớ riêng đang lưu:**\n"]
+    for it in items:
+        lines.append(f"- `#{it['id']}` [{it['category']}]: {it['content']}")
+    await _reply_md(update.message, "\n".join(lines))
+
+
+async def cmd_forget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    if not context.args:
+        await update.message.reply_text("Cú pháp: `/forget <id hoặc từ khóa | all>`", parse_mode="Markdown")
+        return
+    uid = update.effective_user.id
+    target = " ".join(context.args).strip()
+    if target.lower() == "all":
+        count = await asyncio.to_thread(memory_store.clear_memories, uid)
+        await update.message.reply_text(f"Đã xóa `{count}` trí nhớ.", parse_mode="Markdown")
+        return
+    count = await asyncio.to_thread(memory_store.forget_memory, uid, target)
+    await update.message.reply_text(f"Đã xóa `{count}` mục khớp `{target}`.", parse_mode="Markdown")
+
+
 async def cmd_clear_dead(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
@@ -664,7 +651,7 @@ async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
     uid = update.effective_user.id
-    clear_history_db(uid)
+    await asyncio.to_thread(memory_store.clear_history, uid)
     user_skills.pop(uid, None)
     _cooldown_until.clear()
     await update.message.reply_text("Đã xóa lịch sử hội thoại và reset cooldown model.")
@@ -694,8 +681,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             file_out.write(buf.getvalue())
         await asyncio.to_thread(cleanup_upload_dir, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, filepath)
         user_files[user_id] = filepath
-        save_message(user_id, "user", f"[File uploaded]: {name}")
+        await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[File uploaded]: {name}")
         keyboard = [
+            [InlineKeyboardButton("Soi cấu trúc & Dylib", callback_data="action_inspect")],
             [InlineKeyboardButton("Auto Patch & Xuất IPA", callback_data="action_patch")],
             [InlineKeyboardButton("Quét tìm Key/URL", callback_data="action_scan")],
             [InlineKeyboardButton("Hủy", callback_data="action_cancel")],
@@ -729,7 +717,21 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.edit_message_text("Không tìm thấy file trên server.")
         return
 
-    if action == "action_patch":
+    app_key = os.path.basename(filepath)
+
+    if action == "action_inspect":
+        await query.edit_message_text("Đang soi cấu trúc tệp, plist và dylib...")
+        try:
+            report = await asyncio.to_thread(inspect_ipa_structure, filepath)
+            first_line = report.splitlines()[1] if len(report.splitlines()) > 1 else report[:200]
+            await asyncio.to_thread(memory_store.add_app_note, user_id, app_key, f"Đã soi cấu trúc: {first_line}")
+            await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[Inspect IPA]: {app_key}")
+            await asyncio.to_thread(memory_store.save_message, user_id, "assistant", report[:2000])
+            await _reply_md(query.message, report)
+        except Exception as e:
+            await query.message.reply_text(f"Lỗi soi cấu trúc: {e}")
+
+    elif action == "action_patch":
         await query.edit_message_text("Đang patch binary và đóng gói IPA...")
         try:
             msg_log, out_path = await asyncio.to_thread(
@@ -739,6 +741,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 MAX_UPLOAD_DIR_BYTES,
                 MAX_UPLOAD_DIR_MB,
             )
+            summary_note = msg_log.splitlines()[0] if msg_log else "Đã chạy patch IPA"
+            await asyncio.to_thread(memory_store.add_app_note, user_id, app_key, f"Patch: {summary_note}")
             if not out_path:
                 await _reply_md(query.message, msg_log)
                 return
@@ -761,6 +765,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await query.message.reply_text(err_or_app)
                 return
             scan_result = await asyncio.to_thread(deep_scan_for_keys, extract_dir)
+            await asyncio.to_thread(memory_store.add_app_note, user_id, app_key, "Đã quét chuỗi key/URL/dylib")
             await _reply_md(query.message, scan_result)
         except Exception as e:
             await query.message.reply_text(f"Lỗi quét: {e}")
@@ -807,16 +812,20 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         try:
             prompt_text = raw_caption or "Hãy phân tích chi tiết ảnh/video này (và nội dung link nếu có)."
             enriched_text = await _enrich_with_links(prompt_text)
+            active_ipa = user_files.get(user_id)
+            if active_ipa and os.path.exists(active_ipa):
+                ipa_ctx = await asyncio.to_thread(inspect_ipa_structure, active_ipa)
+                enriched_text = f"{enriched_text}\n\n[Ngữ cảnh tệp IPA đang mở]:\n{ipa_ctx}"
+
             parts: List[Dict[str, Any]] = [{"type": "text", "text": enriched_text}]
             for url_img in image_urls:
                 parts.append({"type": "image_url", "image_url": {"url": url_img}})
 
             final_prompt = BASE_SYSTEM_PROMPT + SKILL_PROMPTS.get(user_skills.get(user_id, ""), "")
-            history = get_history(user_id, MAX_HISTORY)
-            messages = [{"role": "system", "content": final_prompt}] + history + [{"role": "user", "content": parts}]
+            messages = await _build_user_messages(user_id, final_prompt, parts, raw_text=raw_caption)
             _, _, reply = await call_with_fallback(messages, True, placeholder)
-            save_message(user_id, "user", note)
-            save_message(user_id, "assistant", reply)
+            await asyncio.to_thread(memory_store.save_message, user_id, "user", note)
+            await asyncio.to_thread(memory_store.save_message, user_id, "assistant", reply)
             chunks = _split(reply)
             await _edit_md(placeholder, chunks[0])
             for c in chunks[1:]:
@@ -840,13 +849,17 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 await _edit_md(placeholder, "Đang mở và đọc link...")
             enriched = await _enrich_with_links(prompt_text)
 
+            active_ipa = user_files.get(user_id)
+            if active_ipa and os.path.exists(active_ipa):
+                ipa_ctx = await asyncio.to_thread(inspect_ipa_structure, active_ipa)
+                enriched = f"{enriched}\n\n[Ngữ cảnh tệp IPA đang mở]:\n{ipa_ctx}"
+
             final_prompt = BASE_SYSTEM_PROMPT + SKILL_PROMPTS.get(user_skills.get(user_id, ""), "")
-            history = get_history(user_id, MAX_HISTORY)
-            messages = [{"role": "system", "content": final_prompt}] + history + [{"role": "user", "content": enriched}]
+            messages = await _build_user_messages(user_id, final_prompt, enriched, raw_text=prompt_text)
 
             _, _, reply = await call_with_fallback(messages, False, placeholder)
-            save_message(user_id, "user", prompt_text)
-            save_message(user_id, "assistant", reply)
+            await asyncio.to_thread(memory_store.save_message, user_id, "user", prompt_text)
+            await asyncio.to_thread(memory_store.save_message, user_id, "assistant", reply)
 
             chunks = _split(reply)
             await _edit_md(placeholder, chunks[0])
@@ -854,6 +867,17 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 await _reply_md(msg, c)
         except Exception as e:
             await _edit_md(placeholder, f"Lỗi: {e}")
+
+
+async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.message.text:
+        return
+    cmd = update.message.text.split()[0]
+    await update.message.reply_text(
+        f"Lệnh `{cmd}` không tồn tại.\n"
+        "Các lệnh hỗ trợ: `/start`, `/skills`, `/remember`, `/memories`, `/forget`, `/geo`, `/cf`, `/clear_dead`, `/reset`, `/run`.",
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_geo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -905,8 +929,8 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _edit_md(msg, f"**[OUTPUT]**\n```bash\n{chunks[0]}\n```")
         for c in chunks[1:]:
             await _reply_md(update.message, f"```bash\n{c}\n```")
-        save_message(user_id, "user", f"[Run]: {cmd}")
-        save_message(user_id, "assistant", f"[Output]: {out[:500]}")
+        await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[Run]: {cmd}")
+        await asyncio.to_thread(memory_store.save_message, user_id, "assistant", f"[Output]: {out[:500]}")
     except Exception as e:
         await msg.edit_text(f"Lỗi chạy lệnh: {e}")
 
@@ -914,7 +938,6 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("Thiếu BOT_TOKEN")
-    init_db()
     cleanup_upload_dir(UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES)
 
     app = (
@@ -929,6 +952,9 @@ def main() -> None:
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("skills", cmd_skills))
+    app.add_handler(CommandHandler("remember", cmd_remember))
+    app.add_handler(CommandHandler("memories", cmd_memories))
+    app.add_handler(CommandHandler("forget", cmd_forget))
     app.add_handler(CommandHandler("geo", cmd_geo))
     app.add_handler(CommandHandler("cf", cmd_cf))
     app.add_handler(CommandHandler("clear_dead", cmd_clear_dead))
@@ -938,6 +964,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(button_handler, pattern="^action_"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION, handle_media))
+    app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat_ai))
 
     log.info("Bot đang chạy...")
