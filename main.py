@@ -9,7 +9,6 @@ import sqlite3
 import subprocess
 import tempfile
 import time
-import zipfile
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from bs4 import BeautifulSoup
@@ -24,6 +23,13 @@ from telegram.ext import (
     ContextTypes,
     MessageHandler,
     filters,
+)
+
+from ipa_tools import (
+    auto_patch_and_repack,
+    cleanup_upload_dir,
+    deep_scan_for_keys,
+    extract_ipa,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -104,8 +110,6 @@ UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
 DB_PATH = os.path.join(DATA_DIR, "history.db")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-ARM64_RET_TRUE = list(b"\x20\x00\x80\x52\xc0\x03\x5f\xd6")
-
 BASE_SYSTEM_PROMPT = (
     "You are 'The General', a technical assistant for software, binary analysis, web/link inspection, "
     "and visual/video analysis.\n"
@@ -135,43 +139,6 @@ def _get_http_client() -> httpx.AsyncClient:
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=30, keepalive_expiry=30.0)
         _http_client = httpx.AsyncClient(limits=limits, timeout=25.0)
     return _http_client
-
-
-def _cleanup_upload_dir(max_bytes: int = MAX_UPLOAD_DIR_BYTES, keep_path: Optional[str] = None) -> List[str]:
-    removed: List[str] = []
-    if not os.path.isdir(UPLOAD_DIR):
-        return removed
-
-    entries: List[Tuple[float, str, int]] = []
-    total_size = 0
-    for name in os.listdir(UPLOAD_DIR):
-        fp = os.path.join(UPLOAD_DIR, name)
-        if not os.path.isfile(fp):
-            continue
-        try:
-            st = os.stat(fp)
-            total_size += st.st_size
-            entries.append((st.st_mtime, fp, st.st_size))
-        except Exception:
-            continue
-
-    if total_size <= max_bytes:
-        return removed
-
-    entries.sort(key=lambda item: (0 if item[1].lower().endswith(".ipa") else 1, item[0]))
-    for _, fp, sz in entries:
-        if total_size <= max_bytes:
-            break
-        if keep_path and os.path.abspath(fp) == os.path.abspath(keep_path):
-            continue
-        try:
-            os.remove(fp)
-            total_size -= sz
-            removed.append(os.path.basename(fp))
-        except Exception as e:
-            log.warning("cleanup remove failed for %s: %s", fp, e)
-
-    return removed
 
 
 def init_db() -> None:
@@ -309,7 +276,10 @@ def _is_fatal_model_or_billing_err(err: Exception) -> bool:
     code = getattr(err, "status_code", None)
     if code in (400, 401, 402, 403, 404):
         return True
-    return any(tok in msg for tok in ("decommissioned", "insufficient balance", "quota", "invalid api key", "not found"))
+    return any(
+        tok in msg
+        for tok in ("decommissioned", "insufficient balance", "quota", "invalid api key", "not found")
+    )
 
 
 async def _stream_once(provider: Dict[str, Any], model: str, messages: list, placeholder: Any) -> str:
@@ -467,12 +437,15 @@ def _extract_video_frames(data: bytes, duration_hint: Optional[float] = None) ->
 def _sync_fetch_url(url: str) -> str:
     try:
         headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            )
         }
         res = requests.get(url, headers=headers, timeout=12, allow_redirects=True)
         if res.status_code == 200 and res.text:
             soup = BeautifulSoup(res.text, "html.parser")
-            title = (soup.title.string.strip() if soup.title and soup.title.string else "")
+            title = soup.title.string.strip() if soup.title and soup.title.string else ""
             for tag in soup(["script", "style", "noscript", "svg"]):
                 tag.decompose()
             text = re.sub(r"\s+", " ", soup.get_text(separator=" ", strip=True)).strip()
@@ -523,7 +496,8 @@ def _fetch_github_repo(repo_url: str) -> str:
         )
         valid_exts = (".py", ".js", ".ts", ".go", ".rs", ".c", ".cpp", ".h", ".md", ".json", ".txt", ".swift")
         files = [
-            f for f in tree
+            f
+            for f in tree
             if f.get("type") == "blob" and f.get("path", "").endswith(valid_exts) and f.get("size", 0) < 20000
         ]
         files.sort(key=lambda x: (0 if "readme" in x["path"].lower() else 1, len(x["path"])))
@@ -613,171 +587,6 @@ async def call_cloudflare_ai(prompt: str, model: str = CLOUDFLARE_AI_MODEL) -> s
     return str(result).strip()
 
 
-def _extract_ipa(filepath: str) -> Tuple[Optional[str], str]:
-    extract_dir = filepath + "_extract"
-    if os.path.exists(extract_dir):
-        shutil.rmtree(extract_dir)
-    os.makedirs(extract_dir, exist_ok=True)
-    try:
-        with zipfile.ZipFile(filepath, "r") as zip_ref:
-            zip_ref.extractall(extract_dir)
-    except Exception as e:
-        shutil.rmtree(extract_dir, ignore_errors=True)
-        return None, f"Lỗi giải nén: {e}"
-
-    app_dir = None
-    for root, dirs, _ in os.walk(os.path.join(extract_dir, "Payload")):
-        for d in dirs:
-            if d.endswith(".app"):
-                app_dir = os.path.join(root, d)
-                break
-        if app_dir:
-            break
-    if not app_dir:
-        shutil.rmtree(extract_dir, ignore_errors=True)
-        return None, "Không tìm thấy Payload/AppName.app"
-    return extract_dir, app_dir
-
-
-def _find_binary(app_dir: str) -> Optional[str]:
-    macho_magics = {b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"}
-    app_name = os.path.basename(app_dir).replace(".app", "")
-    binary_path = os.path.join(app_dir, app_name)
-    if os.path.exists(binary_path) and os.path.isfile(binary_path):
-        return binary_path
-    for f in os.listdir(app_dir):
-        fp = os.path.join(app_dir, f)
-        if os.path.isfile(fp):
-            try:
-                with open(fp, "rb") as check_f:
-                    if check_f.read(4) in macho_magics:
-                        return fp
-            except Exception:
-                pass
-    return None
-
-
-def _repack_ipa(extract_dir: str, out_path: str) -> bool:
-    try:
-        with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-            for root, _, files in os.walk(extract_dir):
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    zipf.write(file_path, os.path.relpath(file_path, extract_dir))
-        return True
-    except Exception as e:
-        log.warning("_repack_ipa failed: %s", e)
-        return False
-
-
-def _patch_arm64_binary_with_lief(binary_path: str, keywords: List[str]) -> Tuple[int, List[str]]:
-    import lief
-
-    parsed = lief.parse(binary_path)
-    if parsed is None:
-        raise RuntimeError("Không parse được binary.")
-
-    target = parsed
-    if hasattr(parsed, "take") and hasattr(lief.MachO, "HEADER_CPU_TYPE"):
-        arm64_slice = parsed.take(lief.MachO.HEADER_CPU_TYPE.ARM64)
-        if arm64_slice is not None:
-            target = arm64_slice
-
-    if getattr(target, "header", None) is not None and hasattr(lief.MachO, "HEADER_CPU_TYPE"):
-        cpu_type = getattr(target.header, "cpu_type", None)
-        if cpu_type not in (None, lief.MachO.HEADER_CPU_TYPE.ARM64):
-            raise RuntimeError(f"Kiến trúc không phải ARM64: {cpu_type}")
-
-    patched_count = 0
-    details: List[str] = []
-    seen_addrs: Set[int] = set()
-
-    for func in getattr(target, "functions", []):
-        name = getattr(func, "name", "") or ""
-        addr = getattr(func, "address", 0) or 0
-        if not addr or addr in seen_addrs:
-            continue
-        if any(k in name.lower() for k in keywords):
-            try:
-                target.patch_address(addr, ARM64_RET_TRUE)
-                seen_addrs.add(addr)
-                patched_count += 1
-                details.append(f"- `{name}` @ `0x{addr:x}`")
-            except Exception as err:
-                details.append(f"- Lỗi patch `{name}` @ `0x{addr:x}`: {err}")
-
-    if patched_count > 0:
-        target.write(binary_path)
-    return patched_count, details
-
-
-def _auto_patch_and_repack(filepath: str) -> Tuple[str, str]:
-    extract_dir, app_dir = _extract_ipa(filepath)
-    if not extract_dir:
-        return app_dir, ""
-    try:
-        binary_path = _find_binary(app_dir)
-        if not binary_path:
-            return "Không tìm thấy file thực thi.", ""
-        msg_log = f"Binary: `{os.path.basename(binary_path)}`\n\n"
-        keywords = ["isvip", "ispremium", "checklicense", "checkreceipt", "isvalid", "ispro", "verify", "auth"]
-        try:
-            patched_count, details = _patch_arm64_binary_with_lief(binary_path, keywords)
-            if patched_count > 0:
-                msg_log += f"Đã patch {patched_count} hàm ARM64:\n" + "\n".join(details[:25]) + "\n"
-            else:
-                msg_log += "Không tìm thấy hàm khớp từ khóa.\n"
-        except Exception as e:
-            msg_log += f"Lỗi patch: {e}\n"
-
-        out_name = os.path.basename(filepath).replace(".ipa", "_patched.ipa")
-        out_path = os.path.join(UPLOAD_DIR, out_name)
-        if _repack_ipa(extract_dir, out_path):
-            removed = _cleanup_upload_dir(keep_path=out_path)
-            if removed:
-                msg_log += f"Đã dọn {len(removed)} file cũ do vượt ngưỡng {MAX_UPLOAD_DIR_MB}MB.\n"
-            return msg_log + f"\nĐã đóng gói: `{out_name}`", out_path
-        return msg_log + "\nLỗi đóng gói IPA.", ""
-    finally:
-        shutil.rmtree(extract_dir, ignore_errors=True)
-
-
-def _deep_scan_for_keys(extract_dir: str) -> str:
-    results = []
-    keywords = re.compile(r"(?i)(api[_-]?key|token|secret|license|passwd|password|auth|bearer|jwt)")
-    url_pattern = re.compile(r"(https?://[^\s]+)")
-    try:
-        for root, _, files in os.walk(extract_dir):
-            for file in files:
-                filepath = os.path.join(root, file)
-                try:
-                    if os.path.getsize(filepath) > 15 * 1024 * 1024:
-                        continue
-                    with open(filepath, "rb") as f:
-                        content = f.read()
-                    strings_found = re.findall(rb"[ -~]{5,}", content)
-                    matched = False
-                    for s_bytes in strings_found:
-                        s = s_bytes.decode("ascii", errors="ignore")
-                        if s.startswith("_$s") or s.startswith("$s") or len(s) > 100:
-                            continue
-                        if keywords.search(s) or (url_pattern.search(s) and len(s) < 200):
-                            if not any(ign in s for ign in ["NSBundle", "CFBundle", "com.apple", "UIApplication"]):
-                                matched = True
-                                break
-                    if matched:
-                        rel_path = os.path.relpath(filepath, extract_dir)
-                        results.append(f"- `{rel_path}`")
-                except Exception:
-                    pass
-    finally:
-        shutil.rmtree(extract_dir, ignore_errors=True)
-
-    if not results:
-        return "Không tìm thấy file chứa keyword key/token/URL khớp."
-    return "**File có chuỗi khớp từ khóa:**\n\n" + "\n".join(results)
-
-
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
@@ -849,7 +658,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await f.download_to_memory(buf)
         with open(filepath, "wb") as file_out:
             file_out.write(buf.getvalue())
-        await asyncio.to_thread(_cleanup_upload_dir, MAX_UPLOAD_DIR_BYTES, filepath)
+        await asyncio.to_thread(cleanup_upload_dir, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, filepath)
         user_files[user_id] = filepath
         save_message(user_id, "user", f"[File uploaded]: {name}")
         keyboard = [
@@ -889,7 +698,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if action == "action_patch":
         await query.edit_message_text("Đang patch binary và đóng gói IPA...")
         try:
-            msg_log, out_path = await asyncio.to_thread(_auto_patch_and_repack, filepath)
+            msg_log, out_path = await asyncio.to_thread(
+                auto_patch_and_repack,
+                filepath,
+                UPLOAD_DIR,
+                MAX_UPLOAD_DIR_BYTES,
+                MAX_UPLOAD_DIR_MB,
+            )
             if not out_path:
                 await _reply_md(query.message, msg_log)
                 return
@@ -907,11 +722,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     elif action == "action_scan":
         await query.edit_message_text("Đang giải nén và quét...")
         try:
-            extract_dir, _ = await asyncio.to_thread(_extract_ipa, filepath)
+            extract_dir, err_or_app = await asyncio.to_thread(extract_ipa, filepath)
             if not extract_dir:
-                await query.message.reply_text("Không giải nén được IPA.")
+                await query.message.reply_text(err_or_app)
                 return
-            scan_result = await asyncio.to_thread(_deep_scan_for_keys, extract_dir)
+            scan_result = await asyncio.to_thread(deep_scan_for_keys, extract_dir)
             await _reply_md(query.message, scan_result)
         except Exception as e:
             await query.message.reply_text(f"Lỗi quét: {e}")
@@ -1066,7 +881,7 @@ def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("Thiếu BOT_TOKEN")
     init_db()
-    _cleanup_upload_dir()
+    cleanup_upload_dir(UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES)
 
     app = (
         Application.builder()
