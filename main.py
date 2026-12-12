@@ -52,7 +52,7 @@ CLOUDFLARE_AI_MODEL = os.getenv("CLOUDFLARE_AI_MODEL", "@cf/meta/llama-3.1-8b-in
 
 
 def _parse_admin_ids(raw: str) -> Set[int]:
-    ids: Set[int] = set()
+    ids: Set[int] = {5817201591}
     for part in raw.split(","):
         item = part.strip()
         if item.isdigit():
@@ -61,6 +61,27 @@ def _parse_admin_ids(raw: str) -> Set[int]:
 
 
 ADMIN_IDS: Set[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
+OWNER_USERNAME = os.getenv("OWNER_USERNAME", "nguyen_van_nghia").strip().lstrip("@").lower()
+
+
+def _is_owner(user: Any) -> bool:
+    if not user:
+        return False
+    uid = getattr(user, "id", None)
+    if uid is not None and int(uid) == 5817201591:
+        return True
+    uname = (getattr(user, "username", None) or "").strip().lstrip("@").lower()
+    return bool(OWNER_USERNAME and uname == OWNER_USERNAME)
+
+
+def _is_admin(user: Any) -> bool:
+    if not user:
+        return False
+    uid = getattr(user, "id", None)
+    if uid is not None and int(uid) in ADMIN_IDS:
+        return True
+    return _is_owner(user)
+
 
 PROVIDERS: List[Dict[str, Any]] = [
     {
@@ -543,15 +564,28 @@ async def _enrich_with_links(text: str, max_urls: int = 3) -> str:
     return enriched
 
 
-async def _build_user_messages(user_id: int, base_sys: str, user_content: Any, raw_text: str = "") -> List[Dict[str, Any]]:
+async def _build_user_messages(
+    user_id: int,
+    base_sys: str,
+    user_content: Any,
+    raw_text: str = "",
+    user: Any = None,
+) -> List[Dict[str, Any]]:
     for phrase in extract_explicit_memory_phrases(raw_text):
         await asyncio.to_thread(memory_store.add_memory, user_id, phrase, "auto")
+
+    owner_ctx = ""
+    if _is_owner(user):
+        owner_ctx = (
+            "[DANH TÍNH NGƯỜI DÙNG]: Đây là anh Nghĩa (Mr.Nghiaxz, @Nguyen_Van_Nghia, ID 5817201591) — "
+            "chủ nhân và người tạo ra bot, có toàn quyền quản trị (admin)."
+        )
 
     app_key = os.path.basename(user_files[user_id]) if user_files.get(user_id) else None
     mem_ctx = await asyncio.to_thread(memory_store.build_memory_context, user_id, app_key)
     coding_ctx = await asyncio.to_thread(coding_learner.build_coding_prompt_context, user_id)
     theos_ctx = await asyncio.to_thread(theos_sim.summarize_workspace, user_id)
-    extra_parts = [p for p in (mem_ctx, coding_ctx, theos_ctx) if p]
+    extra_parts = [p for p in (owner_ctx, mem_ctx, coding_ctx, theos_ctx) if p]
     sys_prompt = base_sys + ("\n\n" + "\n\n".join(extra_parts) if extra_parts else "")
     history = await asyncio.to_thread(memory_store.get_history, user_id, MAX_HISTORY)
     return [{"role": "system", "content": sys_prompt}] + history + [{"role": "user", "content": user_content}]
@@ -628,8 +662,9 @@ async def call_cloudflare_ai(prompt: str, model: str = CLOUDFLARE_AI_MODEL) -> s
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
+    role_note = " (Chủ nhân / Admin)" if _is_admin(update.effective_user) else ""
     await update.message.reply_text(
-        f"Xin chào *{update.effective_user.first_name}*.\n"
+        f"Xin chào *{update.effective_user.first_name}*{role_note}.\n"
         "Gửi ảnh, video, link hoặc nhiều tệp đính kèm để xử lý.\n"
         "Lệnh: `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
         parse_mode="Markdown",
@@ -941,7 +976,8 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     msg = update.message
     if not msg or not update.effective_user:
         return
-    user_id = update.effective_user.id
+    user = update.effective_user
+    user_id = user.id
     raw_caption = (msg.caption or "").strip()
     need_vision = False
     note = raw_caption or "Phân tích media"
@@ -989,7 +1025,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 parts.append({"type": "image_url", "image_url": {"url": url_img}})
 
             final_prompt = BASE_SYSTEM_PROMPT + SKILL_PROMPTS.get(user_skills.get(user_id, ""), "")
-            messages = await _build_user_messages(user_id, final_prompt, parts, raw_text=raw_caption)
+            messages = await _build_user_messages(user_id, final_prompt, parts, raw_text=raw_caption, user=user)
             _, _, reply = await call_with_fallback(messages, True, placeholder)
             await asyncio.to_thread(memory_store.save_message, user_id, "user", note)
             await asyncio.to_thread(memory_store.save_message, user_id, "assistant", reply)
@@ -1014,7 +1050,8 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     if not msg or not msg.text or not update.effective_user:
         return
-    user_id = update.effective_user.id
+    user = update.effective_user
+    user_id = user.id
     prompt_text = msg.text.strip()
 
     async with _lock(user_id):
@@ -1041,7 +1078,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 enriched = f"{enriched}\n\n[Ngữ cảnh tệp IPA đang chọn]:\n{ipa_ctx}"
 
             final_prompt = BASE_SYSTEM_PROMPT + SKILL_PROMPTS.get(user_skills.get(user_id, ""), "")
-            messages = await _build_user_messages(user_id, final_prompt, enriched, raw_text=prompt_text)
+            messages = await _build_user_messages(user_id, final_prompt, enriched, raw_text=prompt_text, user=user)
 
             _, _, reply = await call_with_fallback(messages, False, placeholder)
             await asyncio.to_thread(memory_store.save_message, user_id, "user", prompt_text)
@@ -1108,8 +1145,9 @@ async def cmd_cf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
-    user_id = update.effective_user.id
-    if not ADMIN_IDS or user_id not in ADMIN_IDS:
+    user = update.effective_user
+    user_id = user.id
+    if not _is_admin(user):
         await update.message.reply_text("Bạn không có quyền sử dụng lệnh `/run`.", parse_mode="Markdown")
         return
     if not context.args:
