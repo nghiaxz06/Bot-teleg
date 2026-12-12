@@ -40,6 +40,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 log = logging.getLogger("mani")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+CUSTOM_AI_BASE = os.getenv(
+    "CUSTOM_AI_BASE", "https://compiled-muscles-titten-lecture.trycloudflare.com/v1"
+).strip()
+CUSTOM_AI_KEY = os.getenv(
+    "CUSTOM_AI_KEY", "8c49198baac140658e5ea708b8b41a2898ff"
+).strip()
 GROQ_KEY = os.getenv("GROQ_KEY", "").strip()
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
 DEEPSEEK_KEY = os.getenv("DEEPSEEK_KEY", "").strip()
@@ -50,9 +56,11 @@ CLOUDFLARE_KEY = os.getenv("CLOUDFLARE_KEY", "").strip()
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
 CLOUDFLARE_AI_MODEL = os.getenv("CLOUDFLARE_AI_MODEL", "@cf/meta/llama-3.1-8b-instruct").strip()
 
+OWNER_ID = 5817201591
+
 
 def _parse_admin_ids(raw: str) -> Set[int]:
-    ids: Set[int] = {5817201591}
+    ids: Set[int] = {OWNER_ID}
     for part in raw.split(","):
         item = part.strip()
         if item.isdigit():
@@ -68,7 +76,7 @@ def _is_owner(user: Any) -> bool:
     if not user:
         return False
     uid = getattr(user, "id", None)
-    if uid is not None and int(uid) == 5817201591:
+    if uid is not None and int(uid) == OWNER_ID:
         return True
     uname = (getattr(user, "username", None) or "").strip().lstrip("@").lower()
     return bool(OWNER_USERNAME and uname == OWNER_USERNAME)
@@ -83,7 +91,25 @@ def _is_admin(user: Any) -> bool:
     return _is_owner(user)
 
 
+async def _ensure_admin(update: Update, reply_deny: bool = False) -> bool:
+    user = update.effective_user
+    if _is_admin(user):
+        return True
+    if reply_deny and update.message:
+        await update.message.reply_text("Bot chỉ hoạt động với admin.")
+    return False
+
+
 PROVIDERS: List[Dict[str, Any]] = [
+    {
+        "name": "custom_bypass",
+        "base": CUSTOM_AI_BASE,
+        "key": CUSTOM_AI_KEY,
+        "text": ["deepseek-v4.1-flash", "hy4flash-free"],
+        "vision": ["deepseek-v4.1-flash", "hy4flash-free"],
+        "max_tokens": 3500,
+        "timeout": 25.0,
+    },
     {
         "name": "groq",
         "base": "https://api.groq.com/openai/v1",
@@ -134,7 +160,7 @@ PROVIDERS: List[Dict[str, Any]] = [
         "timeout": 35.0,
     },
 ]
-PROVIDERS = [p for p in PROVIDERS if p.get("key")]
+PROVIDERS = [p for p in PROVIDERS if p.get("key") and p.get("base")]
 
 MAX_TG_DOWNLOAD = 50 * 1024 * 1024
 MAX_UPLOAD_DIR_MB = max(10, int(os.getenv("MAX_UPLOAD_DIR_MB", "500")))
@@ -334,7 +360,7 @@ async def _stream_once(provider: Dict[str, Any], model: str, messages: list, pla
 
 async def call_with_fallback(messages: list, need_vision: bool, placeholder: Any) -> Tuple[str, str, str]:
     if not PROVIDERS:
-        raise RuntimeError("Chưa cấu hình API key nào (GROQ_KEY, GEMINI_KEY, DEEPSEEK_KEY, SAMBANOVA_KEY).")
+        raise RuntimeError("Chưa cấu hình provider AI nào.")
 
     errors: List[str] = []
     for provider in PROVIDERS:
@@ -577,7 +603,7 @@ async def _build_user_messages(
     owner_ctx = ""
     if _is_owner(user):
         owner_ctx = (
-            "[DANH TÍNH NGƯỜI DÙNG]: Đây là anh Nghĩa (Mr.Nghiaxz, @Nguyen_Van_Nghia, ID 5817201591) — "
+            f"[DANH TÍNH NGƯỜI DÙNG]: Đây là anh Nghĩa (@Nguyen_Van_Nghia, ID {OWNER_ID}) — "
             "chủ nhân và người tạo ra bot, có toàn quyền quản trị (admin)."
         )
 
@@ -662,17 +688,20 @@ async def call_cloudflare_ai(prompt: str, model: str = CLOUDFLARE_AI_MODEL) -> s
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
-    role_note = " (Chủ nhân / Admin)" if _is_admin(update.effective_user) else ""
+    if not await _ensure_admin(update, reply_deny=True):
+        return
     await update.message.reply_text(
-        f"Xin chào *{update.effective_user.first_name}*{role_note}.\n"
+        f"Xin chào *{update.effective_user.first_name}* (Chủ nhân / Admin).\n"
         "Gửi ảnh, video, link hoặc nhiều tệp đính kèm để xử lý.\n"
-        "Lệnh: `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
+        "Lệnh: `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
 
 
 async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
+        return
+    if not await _ensure_admin(update, reply_deny=True):
         return
     uid = update.effective_user.id
     items = [p for p in user_files_list.get(uid, []) if os.path.exists(p)]
@@ -701,7 +730,7 @@ async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_skills(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
+    if not update.message or not await _ensure_admin(update, reply_deny=True):
         return
     keyboard = [
         [InlineKeyboardButton("Frida Script", callback_data="skill_frida")],
@@ -717,6 +746,9 @@ async def skill_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     query = update.callback_query
     if not query or not update.effective_user:
         return
+    if not _is_admin(update.effective_user):
+        await query.answer("Chỉ admin mới dùng được bot.", show_alert=True)
+        return
     await query.answer()
     user_id = update.effective_user.id
     data = query.data or ""
@@ -730,7 +762,7 @@ async def skill_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def cmd_remember(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user:
+    if not update.message or not update.effective_user or not await _ensure_admin(update, reply_deny=True):
         return
     if not context.args:
         await update.message.reply_text("Cú pháp: `/remember <nội dung cần nhớ>`", parse_mode="Markdown")
@@ -745,7 +777,7 @@ async def cmd_remember(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def cmd_memories(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user:
+    if not update.message or not update.effective_user or not await _ensure_admin(update, reply_deny=True):
         return
     uid = update.effective_user.id
     items = await asyncio.to_thread(memory_store.list_memories, uid, 25)
@@ -759,7 +791,7 @@ async def cmd_memories(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def cmd_forget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user:
+    if not update.message or not update.effective_user or not await _ensure_admin(update, reply_deny=True):
         return
     if not context.args:
         await update.message.reply_text("Cú pháp: `/forget <id hoặc từ khóa | all>`", parse_mode="Markdown")
@@ -775,7 +807,7 @@ async def cmd_forget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def cmd_coding_ctx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user:
+    if not update.message or not update.effective_user or not await _ensure_admin(update, reply_deny=True):
         return
     uid = update.effective_user.id
     grouped = await asyncio.to_thread(coding_learner.get_top_knowledge, uid, 6)
@@ -793,7 +825,7 @@ async def cmd_coding_ctx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def cmd_theos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user:
+    if not update.message or not update.effective_user or not await _ensure_admin(update, reply_deny=True):
         return
     uid = update.effective_user.id
     if not context.args:
@@ -811,7 +843,7 @@ async def cmd_theos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_clear_dead(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
+    if not update.message or not await _ensure_admin(update, reply_deny=True):
         return
     n = len(_cooldown_until)
     _cooldown_until.clear()
@@ -819,7 +851,7 @@ async def cmd_clear_dead(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user:
+    if not update.message or not update.effective_user or not await _ensure_admin(update, reply_deny=True):
         return
     uid = update.effective_user.id
     await asyncio.to_thread(memory_store.clear_history, uid)
@@ -831,6 +863,8 @@ async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     if not msg or not msg.document or not update.effective_user:
+        return
+    if not await _ensure_admin(update, reply_deny=False):
         return
     doc = msg.document
     name = os.path.basename(doc.file_name or "file")
@@ -882,6 +916,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query or not update.effective_user or not query.message:
+        return
+    if not _is_admin(update.effective_user):
+        await query.answer("Bot chỉ hoạt động với admin.", show_alert=True)
         return
     await query.answer()
     user_id = update.effective_user.id
@@ -976,6 +1013,8 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     msg = update.message
     if not msg or not update.effective_user:
         return
+    if not await _ensure_admin(update, reply_deny=False):
+        return
     user = update.effective_user
     user_id = user.id
     raw_caption = (msg.caption or "").strip()
@@ -1050,6 +1089,8 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     if not msg or not msg.text or not update.effective_user:
         return
+    if not await _ensure_admin(update, reply_deny=False):
+        return
     user = update.effective_user
     user_id = user.id
     prompt_text = msg.text.strip()
@@ -1104,16 +1145,18 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
+    if not await _ensure_admin(update, reply_deny=False):
+        return
     cmd = update.message.text.split()[0]
     await update.message.reply_text(
         f"Lệnh `{cmd}` không tồn tại.\n"
-        "Lệnh hỗ trợ: `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
+        "Lệnh hỗ trợ: `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
 
 
 async def cmd_geo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
+    if not update.message or not await _ensure_admin(update, reply_deny=True):
         return
     if not context.args:
         await update.message.reply_text("Cú pháp: `/geo <địa điểm>`", parse_mode="Markdown")
@@ -1128,7 +1171,7 @@ async def cmd_geo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_cf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
+    if not update.message or not await _ensure_admin(update, reply_deny=True):
         return
     if not context.args:
         await update.message.reply_text("Cú pháp: `/cf <prompt>`", parse_mode="Markdown")
