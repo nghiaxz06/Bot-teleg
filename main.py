@@ -63,37 +63,50 @@ PROVIDERS: List[Dict[str, Any]] = [
         "name": "groq",
         "base": "https://api.groq.com/openai/v1",
         "key": GROQ_KEY,
-        "text": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+        "text": [
+            os.getenv("GROQ_TEXT_MODEL", "openai/gpt-oss-120b").strip(),
+            "openai/gpt-oss-20b",
+            "qwen/qwen3-32b",
+            "llama-3.1-8b-instant",
+        ],
         "vision": [],
         "max_tokens": 3500,
-        "timeout": 18.0,
+        "timeout": 20.0,
     },
     {
         "name": "sambanova",
         "base": "https://api.sambanova.ai/v1",
         "key": SAMBANOVA_KEY,
-        "text": ["Meta-Llama-3.3-70B-Instruct", "Meta-Llama-3.1-8B-Instruct"],
+        "text": [os.getenv("SAMBANOVA_TEXT_MODEL", "Meta-Llama-3.3-70B-Instruct").strip()],
         "vision": [],
         "max_tokens": 3500,
-        "timeout": 20.0,
+        "timeout": 25.0,
     },
     {
         "name": "deepseek",
         "base": "https://api.deepseek.com",
         "key": DEEPSEEK_KEY,
-        "text": ["deepseek-chat"],
+        "text": [os.getenv("DEEPSEEK_TEXT_MODEL", "deepseek-chat").strip()],
         "vision": [],
         "max_tokens": 3500,
-        "timeout": 20.0,
+        "timeout": 25.0,
     },
     {
         "name": "gemini",
         "base": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "key": GEMINI_KEY,
-        "text": ["gemini-2.5-flash", "gemini-2.0-flash"],
-        "vision": ["gemini-2.5-flash", "gemini-2.0-flash"],
+        "text": [
+            os.getenv("GEMINI_TEXT_MODEL", "gemini-3.8-flash").strip(),
+            "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen",
+        ],
+        "vision": [
+            os.getenv("GEMINI_VISION_MODEL", "gemini-3.8-flash").strip(),
+            "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen",
+        ],
         "max_tokens": 3500,
-        "timeout": 30.0,
+        "timeout": 35.0,
     },
 ]
 PROVIDERS = [p for p in PROVIDERS if p.get("key")]
@@ -103,6 +116,7 @@ MAX_UPLOAD_DIR_MB = max(10, int(os.getenv("MAX_UPLOAD_DIR_MB", "500")))
 MAX_UPLOAD_DIR_BYTES = MAX_UPLOAD_DIR_MB * 1024 * 1024
 MAX_HISTORY = 10
 MAX_REPLY_CHARS = 3800
+MODEL_COOLDOWN_SEC = 120.0
 URL_PATTERN = re.compile(r"https?://[^\s<>\"')\]]+")
 
 DATA_DIR = os.getenv("DATA_DIR", "/data")
@@ -127,7 +141,7 @@ SKILL_PROMPTS = {
 
 _http_client: Optional[httpx.AsyncClient] = None
 _clients: Dict[str, AsyncOpenAI] = {}
-_dead_models: Set[Tuple[str, str]] = set()
+_cooldown_until: Dict[Tuple[str, str], float] = {}
 user_locks: Dict[int, asyncio.Lock] = {}
 user_skills: Dict[int, str] = {}
 user_files: Dict[int, str] = {}
@@ -271,15 +285,18 @@ async def _reply_md(msg_obj: Any, text: str) -> None:
             await msg_obj.reply_text(chunk)
 
 
-def _is_fatal_model_or_billing_err(err: Exception) -> bool:
-    msg = str(err).lower()
-    code = getattr(err, "status_code", None)
-    if code in (400, 401, 402, 403, 404):
-        return True
-    return any(
-        tok in msg
-        for tok in ("decommissioned", "insufficient balance", "quota", "invalid api key", "not found")
-    )
+def _is_on_cooldown(pname: str, model: str) -> bool:
+    exp = _cooldown_until.get((pname, model))
+    if not exp:
+        return False
+    if time.monotonic() >= exp:
+        _cooldown_until.pop((pname, model), None)
+        return False
+    return True
+
+
+def _set_cooldown(pname: str, model: str, sec: float = MODEL_COOLDOWN_SEC) -> None:
+    _cooldown_until[(pname, model)] = time.monotonic() + sec
 
 
 async def _stream_once(provider: Dict[str, Any], model: str, messages: list, placeholder: Any) -> str:
@@ -317,30 +334,38 @@ async def _stream_once(provider: Dict[str, Any], model: str, messages: list, pla
 
 async def call_with_fallback(messages: list, need_vision: bool, placeholder: Any) -> Tuple[str, str, str]:
     if not PROVIDERS:
-        raise RuntimeError("Chưa cấu hình API key nào.")
-    last_err: Optional[Exception] = None
+        raise RuntimeError("Chưa cấu hình API key nào (GROQ_KEY, GEMINI_KEY, DEEPSEEK_KEY, SAMBANOVA_KEY).")
+
+    errors: List[str] = []
     for provider in PROVIDERS:
         pname = provider["name"]
-        models = provider.get("vision") if need_vision else provider.get("text")
+        models = [m for m in (provider.get("vision") if need_vision else provider.get("text") or []) if m]
         if not models:
             continue
+
         for model in models:
-            if (pname, model) in _dead_models:
+            if _is_on_cooldown(pname, model):
                 continue
             try:
                 text = await _stream_once(provider, model, messages, placeholder)
                 if text:
                     return pname, model, text
             except Exception as e:
-                last_err = e
-                log.warning("Provider %s/%s failed: %s", pname, model, e)
-                if _is_fatal_model_or_billing_err(e):
-                    _dead_models.add((pname, model))
-                    if "insufficient balance" in str(e).lower() or "quota" in str(e).lower():
-                        break
-                if need_vision:
-                    break
-    raise last_err or RuntimeError("Tất cả provider đều lỗi hoặc hết quota.")
+                err_str = str(e)
+                log.warning("Provider %s/%s failed: %s", pname, model, err_str)
+                errors.append(f"{pname}/{model}: {err_str[:140]}")
+                lower = err_str.lower()
+                if any(k in lower for k in ("decommissioned", "not found", "404")):
+                    _set_cooldown(pname, model, 3600.0)
+                elif any(k in lower for k in ("quota", "rate limit", "429", "insufficient balance", "402")):
+                    _set_cooldown(pname, model, 180.0)
+                else:
+                    _set_cooldown(pname, model, 30.0)
+
+    detail = " | ".join(errors[-3:])
+    raise RuntimeError(
+        f"Tất cả provider đều lỗi hoặc hết quota. {detail}" if detail else "Tất cả provider đều lỗi hoặc hết quota."
+    )
 
 
 def _to_data_url(data: bytes, mime: str) -> str:
@@ -593,7 +618,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}*.\n"
         "Gửi ảnh, video dài, link hoặc file `.ipa`/`.dylib` để phân tích.\n"
-        "Dùng `/skills`, `/geo`, `/cf`, `/run` (admin), `/reset`.",
+        "Dùng `/skills`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
         parse_mode="Markdown",
     )
 
@@ -627,13 +652,22 @@ async def skill_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await query.edit_message_text(f"Đã bật chế độ *{skill_name.upper()}*.", parse_mode="Markdown")
 
 
+async def cmd_clear_dead(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    n = len(_cooldown_until)
+    _cooldown_until.clear()
+    await update.message.reply_text(f"Đã xóa `{n}` model khỏi danh sách cooldown.", parse_mode="Markdown")
+
+
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
     uid = update.effective_user.id
     clear_history_db(uid)
     user_skills.pop(uid, None)
-    await update.message.reply_text("Đã xóa lịch sử hội thoại.")
+    _cooldown_until.clear()
+    await update.message.reply_text("Đã xóa lịch sử hội thoại và reset cooldown model.")
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -897,6 +931,7 @@ def main() -> None:
     app.add_handler(CommandHandler("skills", cmd_skills))
     app.add_handler(CommandHandler("geo", cmd_geo))
     app.add_handler(CommandHandler("cf", cmd_cf))
+    app.add_handler(CommandHandler("clear_dead", cmd_clear_dead))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("run", cmd_run))
     app.add_handler(CallbackQueryHandler(skill_button, pattern="^skill_"))
