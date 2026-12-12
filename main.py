@@ -32,6 +32,11 @@ from ipa_tools import (
     extract_ipa,
     inspect_any_file_or_archive,
     inspect_ipa_structure,
+    list_workspace_files,
+    pack_workspace_to_ipa,
+    patch_workspace_hex_or_file,
+    search_in_workspace,
+    unpack_ipa_workspace,
 )
 from memory_tools import BotMemoryStore, extract_explicit_memory_phrases
 from theos_sim import TheosTerminalSimulator
@@ -204,6 +209,7 @@ theos_sim = TheosTerminalSimulator(DATA_DIR)
 BASE_SYSTEM_PROMPT = (
     "Bạn là trợ lý kỹ thuật của anh Nghĩa trên Telegram. "
     "Trả lời tự nhiên, ngắn gọn, đi thẳng vào vấn đề, không lan man hay lặp lại ý cũ nếu người dùng đã chuyển ý. "
+    "Không tự bịa thẻ tool call kiểu <|DSML|...>. "
     "Không dùng heading kiểu # hoặc ##; chỉ dùng **in đậm** và ```code``` khi cần."
 )
 
@@ -267,7 +273,8 @@ def _register_user_file(user_id: int, filepath: str, max_keep: int = 10) -> List
 
 
 def _clean_tg_markdown(text: str) -> str:
-    cleaned = re.sub(r"^\s*---+\s*$", "", text or "", flags=re.MULTILINE)
+    cleaned = re.sub(r"<\|\s*DSML\s*\|.*?<\|\s*/\s*DSML\s*\|>", "", text or "", flags=re.DOTALL)
+    cleaned = re.sub(r"^\s*---+\s*$", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"^\s*#{1,6}\s*(.+)$", r"**\1**", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
@@ -692,10 +699,69 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}* (Chủ nhân / Admin).\n"
-        "Gửi ảnh, video, link hoặc nhiều tệp đính kèm để xử lý.\n"
-        "Lệnh: `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
+        "Gửi ảnh, video, link hoặc tệp `.ipa`/`.zip` để mổ, sửa và đóng gói lại.\n"
+        "Lệnh: `/ipa`, `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
+
+
+async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or not await _ensure_admin(update, reply_deny=True):
+        return
+    uid = update.effective_user.id
+    fp = user_files.get(uid)
+    if not fp or not os.path.exists(fp):
+        await update.message.reply_text("Chưa có tệp nào đang chọn. Gửi file `.ipa`/`.zip` trước.")
+        return
+
+    args = context.args or []
+    sub = args[0].lower() if args else "help"
+
+    if sub == "unpack":
+        ok, info = await asyncio.to_thread(unpack_ipa_workspace, fp)
+        await _reply_md(update.message, info if ok else f"Lỗi: {info}")
+    elif sub == "ls":
+        ext = args[1] if len(args) > 1 else ""
+        out = await asyncio.to_thread(list_workspace_files, fp, ext)
+        await _reply_md(update.message, out)
+    elif sub == "grep":
+        if len(args) < 2:
+            await update.message.reply_text("Cú pháp: `/ipa grep <từ_khóa>`", parse_mode="Markdown")
+            return
+        kw = " ".join(args[1:])
+        out = await asyncio.to_thread(search_in_workspace, fp, kw)
+        await _reply_md(update.message, out)
+    elif sub == "patch_hex":
+        if len(args) < 4:
+            await update.message.reply_text(
+                "Cú pháp: `/ipa patch_hex <đường_dẫn_trong_work> <hex_cũ> <hex_mới>`",
+                parse_mode="Markdown",
+            )
+            return
+        out = await asyncio.to_thread(patch_workspace_hex_or_file, fp, args[1], args[2], args[3])
+        await _reply_md(update.message, out)
+    elif sub == "pack":
+        wait_msg = await update.message.reply_text("Đang đóng gói lại file `.ipa`...")
+        ok, info, out_path = await asyncio.to_thread(pack_workspace_to_ipa, fp, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES)
+        await _edit_md(wait_msg, info)
+        if ok and out_path and os.path.exists(out_path):
+            with open(out_path, "rb") as fh:
+                await context.bot.send_document(
+                    chat_id=update.message.chat_id,
+                    document=fh,
+                    filename=os.path.basename(out_path),
+                    caption="IPA đã đóng gói lại từ workspace.",
+                )
+    else:
+        await update.message.reply_text(
+            "**Lệnh mổ/sửa/đóng gói IPA:**\n"
+            "- `/ipa unpack` — giải nén file hiện tại vào workspace\n"
+            "- `/ipa ls [.dylib|.plist]` — liệt kê file trong workspace\n"
+            "- `/ipa grep <từ_khóa>` — tìm chuỗi trong workspace\n"
+            "- `/ipa patch_hex <file_rel> <old_hex> <new_hex>` — ghi đè hex\n"
+            "- `/ipa pack` — đóng gói lại thành `.ipa` và xuất file",
+            parse_mode="Markdown",
+        )
 
 
 async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -900,12 +966,12 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[File uploaded]: {name}")
         keyboard = [
             [InlineKeyboardButton("Soi cấu trúc tệp", callback_data="action_inspect")],
-            [InlineKeyboardButton("Auto Patch & Xuất IPA", callback_data="action_patch")],
+            [InlineKeyboardButton("Mổ & Đóng gói lại IPA", callback_data="action_patch")],
             [InlineKeyboardButton("Quét tìm Key/URL", callback_data="action_scan")],
             [InlineKeyboardButton("Hủy tệp hiện tại", callback_data="action_cancel")],
         ]
         await msg_wait.edit_text(
-            f"Đã nhận `{name}` (đang giữ `{len(kept)}` tệp, gõ `/files` để xem/đổi tệp). Chọn thao tác:",
+            f"Đã nhận `{name}` (đang giữ `{len(kept)}` tệp, gõ `/files` hoặc `/ipa` để thao tác). Chọn thao tác:",
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown",
         )
@@ -965,9 +1031,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     elif action == "action_patch":
         if not filepath.lower().endswith(".ipa"):
-            await query.message.reply_text("Auto Patch IPA chỉ áp dụng cho file `.ipa`.")
+            await query.message.reply_text("Mổ & đóng gói lại IPA chỉ áp dụng cho file `.ipa`.")
             return
-        await query.edit_message_text("Đang patch binary và đóng gói IPA...")
+        await query.edit_message_text("Đang mổ, patch binary và đóng gói lại IPA...")
         try:
             msg_log, out_path = await asyncio.to_thread(
                 auto_patch_and_repack,
@@ -987,7 +1053,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     chat_id=query.message.chat_id,
                     document=f,
                     filename=os.path.basename(out_path),
-                    caption="IPA đã xử lý.",
+                    caption="IPA đã chỉnh sửa và đóng gói lại.",
                 )
         except Exception as e:
             await query.message.reply_text(f"Lỗi patch: {e}")
@@ -1150,7 +1216,7 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     cmd = update.message.text.split()[0]
     await update.message.reply_text(
         f"Lệnh `{cmd}` không tồn tại.\n"
-        "Lệnh hỗ trợ: `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
+        "Lệnh hỗ trợ: `/ipa`, `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
 
@@ -1227,6 +1293,7 @@ def main() -> None:
     )
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("ipa", cmd_ipa))
     app.add_handler(CommandHandler("files", cmd_files))
     app.add_handler(CommandHandler("skills", cmd_skills))
     app.add_handler(CommandHandler("remember", cmd_remember))
