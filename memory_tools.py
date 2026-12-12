@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import re
@@ -64,8 +63,6 @@ class BotMemoryStore:
         finally:
             conn.close()
 
-    # --- Short-term chat history ---
-
     def save_message(self, user_id: int, role: str, content: str) -> None:
         if not content:
             return
@@ -113,8 +110,6 @@ class BotMemoryStore:
                 conn.close()
         except Exception as e:
             log.warning("clear_history error: %s", e)
-
-    # --- Long-term user memories ---
 
     def add_memory(self, user_id: int, content: str, category: str = "general") -> Tuple[bool, int]:
         cleaned = re.sub(r"\s+", " ", (content or "")).strip()
@@ -207,8 +202,6 @@ class BotMemoryStore:
             log.warning("clear_memories error: %s", e)
             return 0
 
-    # --- Per-app / per-IPA notes ---
-
     def add_app_note(self, user_id: int, app_key: str, note: str) -> None:
         key = (app_key or "").strip()
         val = re.sub(r"\s+", " ", (note or "")).strip()[:600]
@@ -254,8 +247,6 @@ class BotMemoryStore:
         except Exception as e:
             log.warning("get_app_notes error: %s", e)
             return []
-
-    # --- Prompt context builder ---
 
     def build_memory_context(self, user_id: int, app_key: Optional[str] = None, max_items: int = 15) -> str:
         mems = self.list_memories(user_id, limit=max_items)
