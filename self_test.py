@@ -44,8 +44,8 @@ def test_compile_and_imports() -> None:
 
 
 def test_memory_and_learner(tmp_dir: str) -> None:
-    from memory_tools import BotMemoryStore, extract_explicit_memory_phrases
     from coding_learner import CodingLearner
+    from memory_tools import BotMemoryStore, extract_explicit_memory_phrases
 
     db_path = os.path.join(tmp_dir, "test_bot.db")
     mem = BotMemoryStore(db_path)
@@ -86,7 +86,6 @@ def test_memory_and_learner(tmp_dir: str) -> None:
     )
     assert "Bộ não riêng" in offline_msg, "Offline brain reply thiếu header dự phòng"
 
-    # Đóng kết nối nếu có
     sqlite3.connect(db_path).close()
     print("[PASS] BotMemoryStore, CodingLearner và Offline Brain hoạt động đúng.")
 
@@ -105,11 +104,55 @@ def test_ipa_inspect() -> None:
         print("[PASS] inspect_ipa_structure soi đủ plist, dylib và AppGroup.")
 
 
+def test_lief_macho_patch() -> None:
+    try:
+        import lief
+    except ImportError:
+        print("[SKIP] Chưa cài thư viện lief, bỏ qua test patch Mach-O LIEF.")
+        return
+
+    from ipa_tools import ARM64_RET_TRUE, patch_arm64_binary_with_lief
+
+    with tempfile.TemporaryDirectory(prefix="lief_patch_") as td:
+        bin_path = os.path.join(td, "sample_arm64")
+
+        # Tạo Mach-O ARM64 hợp lệ bằng builder của LIEF nếu khả dụng
+        if hasattr(lief.MachO, "Builder") and hasattr(lief.MachO, "Binary"):
+            raw_bin = lief.MachO.Binary()
+            if hasattr(raw_bin, "header") and hasattr(lief.MachO, "HEADER_CPU_TYPE"):
+                raw_bin.header.cpu_type = lief.MachO.HEADER_CPU_TYPE.ARM64
+            if hasattr(raw_bin, "header") and hasattr(lief.MachO, "Header.FILE_TYPE"):
+                raw_bin.header.file_type = lief.MachO.Header.FILE_TYPE.EXECUTE
+            if hasattr(raw_bin, "add_section") and hasattr(lief.MachO, "Section"):
+                sec = lief.MachO.Section("__text", bytes([0x1F, 0x20, 0x03, 0xD5] * 8))
+                raw_bin.add_section(sec)
+            if hasattr(raw_bin, "add_exported_function"):
+                sec_addr = raw_bin.sections[0].virtual_address if raw_bin.sections else 0x100000000
+                raw_bin.add_exported_function(sec_addr, "_isVipUser")
+
+            builder = lief.MachO.Builder(raw_bin)
+            builder.build()
+            with open(bin_path, "wb") as fh:
+                fh.write(bytes(builder.get_build()))
+
+            patched_count, details = patch_arm64_binary_with_lief(bin_path, keywords=["isvip"])
+            assert patched_count >= 1, f"Kỳ vọng patch >= 1 hàm, nhận {patched_count} ({details})"
+
+            reparsed = lief.parse(bin_path)
+            assert reparsed is not None, "Không parse lại được binary sau patch"
+            patched_bytes = list(reparsed.get_content_from_virtual_address(sec_addr, len(ARM64_RET_TRUE)))
+            assert patched_bytes == ARM64_RET_TRUE, "Bytes tại địa chỉ hàm chưa được ghi đè đúng ARM64_RET_TRUE"
+            print("[PASS] Patch binary Mach-O ARM64 bằng LIEF thành công và khớp bytes.")
+        else:
+            print("[SKIP] Phiên bản LIEF hiện tại không hỗ trợ MachO.Builder trực tiếp.")
+
+
 def main() -> None:
     test_compile_and_imports()
     with tempfile.TemporaryDirectory(prefix="bot_selftest_") as td:
         test_memory_and_learner(td)
     test_ipa_inspect()
+    test_lief_macho_patch()
     print("\nTẤT CẢ BÀI TỰ TEST ĐỀU ĐẠT.")
 
 
