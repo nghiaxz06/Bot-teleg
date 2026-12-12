@@ -33,6 +33,7 @@ from ipa_tools import (
     inspect_ipa_structure,
 )
 from memory_tools import BotMemoryStore, extract_explicit_memory_phrases
+from theos_sim import TheosTerminalSimulator
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("mani")
@@ -128,6 +129,7 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 memory_store = BotMemoryStore(DB_PATH)
 coding_learner = CodingLearner(DB_PATH)
+theos_sim = TheosTerminalSimulator(DATA_DIR)
 
 BASE_SYSTEM_PROMPT = (
     "You are 'The General', a technical assistant for software, binary analysis, web/link inspection, "
@@ -504,7 +506,8 @@ async def _build_user_messages(user_id: int, base_sys: str, user_content: Any, r
     app_key = os.path.basename(user_files[user_id]) if user_files.get(user_id) else None
     mem_ctx = await asyncio.to_thread(memory_store.build_memory_context, user_id, app_key)
     coding_ctx = await asyncio.to_thread(coding_learner.build_coding_prompt_context, user_id)
-    extra_parts = [p for p in (mem_ctx, coding_ctx) if p]
+    theos_ctx = await asyncio.to_thread(theos_sim.summarize_workspace, user_id)
+    extra_parts = [p for p in (mem_ctx, coding_ctx, theos_ctx) if p]
     sys_prompt = base_sys + ("\n\n" + "\n\n".join(extra_parts) if extra_parts else "")
     history = await asyncio.to_thread(memory_store.get_history, user_id, MAX_HISTORY)
     return [{"role": "system", "content": sys_prompt}] + history + [{"role": "user", "content": user_content}]
@@ -584,7 +587,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}*.\n"
         "Gửi ảnh, video dài, link hoặc file `.ipa`/`.dylib` để phân tích.\n"
-        "Dùng `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
+        "Dùng `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run` (admin), `/reset`.",
         parse_mode="Markdown",
     )
 
@@ -679,6 +682,24 @@ async def cmd_coding_ctx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         for it in items:
             lines.append(f"- `{it['topic']}` (x{it['hits']}): {it['detail']}")
     await _reply_md(update.message, "\n".join(lines))
+
+
+async def cmd_theos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    uid = update.effective_user.id
+    if not context.args:
+        await update.message.reply_text(
+            "Dùng `/theos init <TênTweak> [bundle_id]`, `/theos save <file> :: <code_1_dòng>`, "
+            "`/theos ls`, `/theos cat <TênTweak>/Tweak.x`, `/theos make`, hoặc `/theos python3 -c \"...\"`.",
+            parse_mode="Markdown",
+        )
+        return
+    cmd_str = " ".join(context.args).strip()
+    wait_msg = await update.message.reply_text("Đang chạy trong môi trường giả lập Theos...")
+    out = await asyncio.to_thread(theos_sim.run_command, uid, cmd_str)
+    await asyncio.to_thread(coding_learner.learn_from_turn, uid, f"[theos]: {cmd_str}\n{out[:400]}", out[:400])
+    await _edit_md(wait_msg, f"**[THEOS SIM]**\n```\n{out}\n```")
 
 
 async def cmd_clear_dead(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -897,6 +918,15 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         placeholder = await msg.reply_text("Đang xử lý...")
         ipa_ctx = ""
         try:
+            saved_ws_files = await asyncio.to_thread(theos_sim.auto_save_code_from_message, user_id, prompt_text)
+            if saved_ws_files:
+                await asyncio.to_thread(
+                    memory_store.add_memory,
+                    user_id,
+                    f"Đã lưu code vào workspace Theos: {', '.join(saved_ws_files)}",
+                    "theos",
+                )
+
             has_url = bool(URL_PATTERN.search(prompt_text))
             if has_url:
                 await _edit_md(placeholder, "Đang mở và đọc link...")
@@ -937,7 +967,7 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     cmd = update.message.text.split()[0]
     await update.message.reply_text(
         f"Lệnh `{cmd}` không tồn tại.\n"
-        "Các lệnh hỗ trợ: `/start`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/geo`, `/cf`, `/clear_dead`, `/reset`, `/run`.",
+        "Các lệnh hỗ trợ: `/start`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/reset`, `/run`.",
         parse_mode="Markdown",
     )
 
@@ -1018,6 +1048,7 @@ def main() -> None:
     app.add_handler(CommandHandler("memories", cmd_memories))
     app.add_handler(CommandHandler("forget", cmd_forget))
     app.add_handler(CommandHandler("coding_ctx", cmd_coding_ctx))
+    app.add_handler(CommandHandler("theos", cmd_theos))
     app.add_handler(CommandHandler("geo", cmd_geo))
     app.add_handler(CommandHandler("cf", cmd_cf))
     app.add_handler(CommandHandler("clear_dead", cmd_clear_dead))
