@@ -105,6 +105,153 @@ def extract_ipa(filepath: str) -> Tuple[Optional[str], str]:
     return extract_dir, app_dir
 
 
+def get_ipa_workspace_dir(filepath: str) -> str:
+    return filepath + "_work"
+
+
+def unpack_ipa_workspace(filepath: str) -> Tuple[bool, str]:
+    """Mổ (giải nén) IPA/ZIP vào thư mục workspace giữ lại để chỉnh sửa nhiều bước."""
+    if not os.path.exists(filepath):
+        return False, "Không tìm thấy file trên server."
+    ws_dir = get_ipa_workspace_dir(filepath)
+    if os.path.exists(ws_dir):
+        shutil.rmtree(ws_dir, ignore_errors=True)
+    os.makedirs(ws_dir, exist_ok=True)
+    try:
+        with zipfile.ZipFile(filepath, "r") as zf:
+            zf.extractall(ws_dir)
+    except Exception as e:
+        shutil.rmtree(ws_dir, ignore_errors=True)
+        return False, f"Lỗi giải nén file: {e}"
+
+    total_files = sum(len(fs) for _, _, fs in os.walk(ws_dir))
+    return True, f"Đã mổ file `{os.path.basename(filepath)}` vào workspace (`{total_files}` file)."
+
+
+def list_workspace_files(filepath: str, filter_ext: str = "", limit: int = 40) -> str:
+    """Liệt kê file bên trong workspace đã mổ."""
+    ws_dir = get_ipa_workspace_dir(filepath)
+    if not os.path.isdir(ws_dir):
+        ok, info = unpack_ipa_workspace(filepath)
+        if not ok:
+            return info
+
+    ext = filter_ext.lower().strip()
+    if ext and not ext.startswith("."):
+        ext = "." + ext
+
+    matched: List[str] = []
+    for root, _, files in os.walk(ws_dir):
+        for fn in sorted(files):
+            rel = os.path.relpath(os.path.join(root, fn), ws_dir)
+            if not ext or rel.lower().endswith(ext):
+                matched.append(rel)
+
+    if not matched:
+        return f"Không có file nào khớp `{ext}` trong workspace."
+
+    head = matched[:limit]
+    extra = f"\n... và `{len(matched) - limit}` file khác." if len(matched) > limit else ""
+    return f"**File trong workspace ({len(matched)}):**\n" + "\n".join(f"- `{p}`" for p in head) + extra
+
+
+def search_in_workspace(filepath: str, keyword: str, max_hits: int = 20) -> str:
+    """Tìm chuỗi ASCII trong các file của workspace."""
+    ws_dir = get_ipa_workspace_dir(filepath)
+    if not os.path.isdir(ws_dir):
+        ok, info = unpack_ipa_workspace(filepath)
+        if not ok:
+            return info
+
+    kw = keyword.strip()
+    if not kw:
+        return "Thiếu từ khóa tìm kiếm."
+
+    pat = re.compile(re.escape(kw), re.IGNORECASE)
+    hits: List[str] = []
+    for root, _, files in os.walk(ws_dir):
+        for fn in sorted(files):
+            fp = os.path.join(root, fn)
+            try:
+                if os.path.getsize(fp) > 25 * 1024 * 1024:
+                    continue
+                with open(fp, "rb") as fh:
+                    blob = fh.read()
+                for raw in re.findall(rb"[ -~]{4,200}", blob):
+                    s = raw.decode("ascii", errors="ignore")
+                    if pat.search(s):
+                        rel = os.path.relpath(fp, ws_dir)
+                        hits.append(f"- `{rel}`: `{s[:120]}`")
+                        if len(hits) >= max_hits:
+                            return f"**Kết quả tìm `{kw}` (tối đa {max_hits}):**\n" + "\n".join(hits)
+            except Exception:
+                continue
+
+    if not hits:
+        return f"Không thấy chuỗi khớp `{kw}`."
+    return f"**Kết quả tìm `{kw}` ({len(hits)}):**\n" + "\n".join(hits)
+
+
+def patch_workspace_hex_or_file(
+    filepath: str,
+    rel_target: str,
+    old_hex: str,
+    new_hex: str,
+) -> str:
+    """Patch byte hex trực tiếp trên file nằm trong workspace (VD: sửa offset/branch)."""
+    ws_dir = get_ipa_workspace_dir(filepath)
+    if not os.path.isdir(ws_dir):
+        ok, info = unpack_ipa_workspace(filepath)
+        if not ok:
+            return info
+
+    clean_rel = rel_target.lstrip("/\\")
+    target_path = os.path.abspath(os.path.join(ws_dir, clean_rel))
+    if not target_path.startswith(os.path.abspath(ws_dir) + os.sep) or not os.path.isfile(target_path):
+        return f"Không tìm thấy file `{clean_rel}` trong workspace."
+
+    try:
+        old_bytes = bytes.fromhex(re.sub(r"[^0-9a-fA-F]", "", old_hex))
+        new_bytes = bytes.fromhex(re.sub(r"[^0-9a-fA-F]", "", new_hex))
+    except Exception as e:
+        return f"Hex không hợp lệ: {e}"
+
+    if not old_bytes or len(old_bytes) != len(new_bytes):
+        return "Chuỗi hex cũ và mới phải có cùng độ dài byte (patch ghi đè trực tiếp)."
+
+    with open(target_path, "rb") as fh:
+        data = fh.read()
+
+    count = data.count(old_bytes)
+    if count == 0:
+        return f"Không tìm thấy mẫu hex `{old_bytes.hex()}` trong `{clean_rel}`."
+
+    patched = data.replace(old_bytes, new_bytes)
+    with open(target_path, "wb") as fh:
+        fh.write(patched)
+
+    return f"Đã patch `{count}` vị trí trong `{clean_rel}`: `{old_bytes.hex()}` -> `{new_bytes.hex()}`."
+
+
+def pack_workspace_to_ipa(
+    filepath: str,
+    upload_dir: str,
+    max_upload_bytes: int,
+) -> Tuple[bool, str, str]:
+    """Đóng gói thư mục workspace thành file .ipa mới để xuất ra."""
+    ws_dir = get_ipa_workspace_dir(filepath)
+    if not os.path.isdir(ws_dir):
+        return False, "Chưa có workspace nào được mổ. Hãy chạy `/ipa unpack` trước.", ""
+
+    base_no_ext = os.path.splitext(os.path.basename(filepath))[0]
+    out_name = f"{base_no_ext}_mod.ipa"
+    out_path = os.path.join(upload_dir, out_name)
+    if repack_ipa(ws_dir, out_path):
+        cleanup_upload_dir(upload_dir, max_upload_bytes, keep_path=out_path)
+        return True, f"Đã đóng gói lại thành `{out_name}`.", out_path
+    return False, "Lỗi đóng gói lại `.ipa`.", ""
+
+
 def find_binary(app_dir: str) -> Optional[str]:
     """Tìm file thực thi chính hoặc Mach-O binary trong thư mục .app."""
     app_name = os.path.basename(app_dir).replace(".app", "")
