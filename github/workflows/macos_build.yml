@@ -1,0 +1,30 @@
+name: macOS Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Build target (dylib | ipa | ios-tweak)"
+        required: false
+        default: "dylib"
+      note:
+        description: "Build note"
+        required: false
+        default: ""
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check environment
+        env:
+          BUILD_TARGET: ${{ inputs.target }}
+          BUILD_NOTE: ${{ inputs.note }}
+        run: |
+          echo "Target: $BUILD_TARGET"
+          echo "Note: $BUILD_NOTE"
+          sw_vers
+          python3 --version
