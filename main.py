@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from bs4 import BeautifulSoup
 import httpx
@@ -28,8 +28,10 @@ from telegram.ext import (
 from coding_learner import CodingLearner
 from ipa_tools import (
     auto_patch_and_repack,
+    cleanup_ipa_artifacts,
     cleanup_upload_dir,
     deep_scan_for_keys,
+    enforce_disk_budget,
     extract_ipa,
     get_ipa_workspace_dir,
     inspect_any_file_or_archive,
@@ -37,6 +39,7 @@ from ipa_tools import (
     list_workspace_files,
     pack_workspace_to_ipa,
     patch_workspace_hex_or_file,
+    remove_path_safe,
     search_in_workspace,
     unpack_ipa_workspace,
 )
@@ -47,6 +50,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 log = logging.getLogger("mani")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+TG_API_SERVER = os.getenv("TG_API_SERVER", "").strip()
 CUSTOM_AI_BASE = os.getenv(
     "CUSTOM_AI_BASE", "https://compiled-muscles-titten-lecture.trycloudflare.com/v1"
 ).strip()
@@ -65,7 +69,7 @@ CLOUDFLARE_AI_MODEL = os.getenv("CLOUDFLARE_AI_MODEL", "@cf/meta/llama-3.1-8b-in
 
 # Môi trường macOS runner (GitHub Actions macOS)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
-MACOS_REPO = os.getenv("MACOS_REPO", "").strip()  # dạng "owner/repo"
+MACOS_REPO = os.getenv("MACOS_REPO", "").strip()
 MACOS_WORKFLOW = os.getenv("MACOS_WORKFLOW", "macos_build.yml").strip()
 MACOS_REF = os.getenv("MACOS_REF", "main").strip()
 
@@ -176,7 +180,8 @@ PROVIDERS: List[Dict[str, Any]] = [
 PROVIDERS = [p for p in PROVIDERS if p.get("key") and p.get("base")]
 
 MAX_TG_DOWNLOAD = 50 * 1024 * 1024
-MAX_UPLOAD_DIR_MB = max(10, int(os.getenv("MAX_UPLOAD_DIR_MB", "500")))
+# Mục 2: Đặt thấp hơn dung lượng disk thực tế (vd disk ~1GB -> đặt 450MB để chừa chỗ giải nén & đóng gói)
+MAX_UPLOAD_DIR_MB = max(50, int(os.getenv("MAX_UPLOAD_DIR_MB", "450")))
 MAX_UPLOAD_DIR_BYTES = MAX_UPLOAD_DIR_MB * 1024 * 1024
 MAX_HISTORY = 6
 MAX_REPLY_CHARS = 3800
@@ -289,19 +294,34 @@ def _lock(user_id: int) -> asyncio.Lock:
     return user_locks[user_id]
 
 
-def _register_user_file(user_id: int, filepath: str, max_keep: int = 10) -> List[str]:
+def _register_user_file(user_id: int, filepath: str, max_keep: int = 5) -> List[str]:
     items = [p for p in user_files_list.get(user_id, []) if p != filepath and os.path.exists(p)]
     items.append(filepath)
     while len(items) > max_keep:
         old = items.pop(0)
-        if old != user_files.get(user_id) and os.path.exists(old):
-            try:
-                os.remove(old)
-            except Exception:
-                pass
+        if old != user_files.get(user_id):
+            cleanup_ipa_artifacts(old, keep_workspaces=False)
+            remove_path_safe(old)
     user_files_list[user_id] = items
     user_files[user_id] = filepath
     return items
+
+
+async def _cleanup_after_ipa_job(
+    source_ipa: str,
+    output_ipa: str = "",
+    keep_output: bool = False,
+    protected: Optional[Iterable[str]] = None,
+) -> None:
+    """Mục 2: Dọn thư mục tạm/workspace, xóa file output sau khi gửi và giữ tổng dung lượng dưới MAX_UPLOAD_DIR_MB."""
+    await asyncio.to_thread(cleanup_ipa_artifacts, source_ipa, keep_workspaces=False)
+    if output_ipa and not keep_output:
+        await asyncio.to_thread(remove_path_safe, output_ipa)
+
+    keep_set: List[str] = [p for p in (protected or []) if p]
+    if output_ipa and keep_output:
+        keep_set.append(output_ipa)
+    await asyncio.to_thread(enforce_disk_budget, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, keep_set)
 
 
 def _clean_tg_markdown(text: str) -> str:
@@ -1025,7 +1045,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}* (Chủ nhân / Admin).\n"
-        "Gửi tệp `.ipa`/`.zip`, ảnh, video hoặc link để xử lý.\n"
+        f"Ngưỡng dọn bộ nhớ upload: `{MAX_UPLOAD_DIR_MB} MB`.\n"
         "Lệnh: `/agent`, `/macos`, `/ipa`, `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
@@ -1078,6 +1098,7 @@ async def cmd_agent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await _edit_md(status_msg, chunks[0])
             for c in chunks[1:]:
                 await _reply_md(update.message, c)
+            active_fp = user_files.get(uid) or ""
             for out_fp in files_out:
                 if os.path.exists(out_fp):
                     with open(out_fp, "rb") as fh:
@@ -1087,6 +1108,9 @@ async def cmd_agent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                             filename=os.path.basename(out_fp),
                             caption="File xuất ra từ Agent.",
                         )
+                    await _cleanup_after_ipa_job(
+                        active_fp, out_fp, keep_output=False, protected=[active_fp] if active_fp else []
+                    )
             await asyncio.to_thread(memory_store.save_message, uid, "user", f"[Agent]: {goal}")
             await asyncio.to_thread(memory_store.save_message, uid, "assistant", report[:2000])
         except Exception as e:
@@ -1128,6 +1152,9 @@ async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         out = await asyncio.to_thread(patch_workspace_hex_or_file, fp, args[1], args[2], args[3])
         await _reply_md(update.message, out)
+    elif sub == "clean":
+        cleaned = await asyncio.to_thread(cleanup_ipa_artifacts, fp, False)
+        await _reply_md(update.message, f"Đã dọn thư mục tạm/workspace: `{', '.join(cleaned) or 'không có'}`.")
     elif sub == "pack":
         wait_msg = await update.message.reply_text("Đang đóng gói lại file `.ipa`...")
         ok, info, out_path = await asyncio.to_thread(pack_workspace_to_ipa, fp, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES)
@@ -1140,6 +1167,7 @@ async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     filename=os.path.basename(out_path),
                     caption="IPA đã đóng gói lại từ workspace.",
                 )
+            await _cleanup_after_ipa_job(fp, out_path, keep_output=False, protected=[fp])
     else:
         await update.message.reply_text(
             "**Lệnh mổ/sửa/đóng gói IPA:**\n"
@@ -1147,7 +1175,8 @@ async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "- `/ipa ls [.dylib|.plist]` — liệt kê file trong workspace\n"
             "- `/ipa grep <từ_khóa>` — tìm chuỗi trong workspace\n"
             "- `/ipa patch_hex <file_rel> <old_hex> <new_hex>` — ghi đè hex\n"
-            "- `/ipa pack` — đóng gói lại thành `.ipa` và xuất file",
+            "- `/ipa pack` — đóng gói lại thành `.ipa`, xuất file và dọn tạm\n"
+            "- `/ipa clean` — xóa ngay thư mục giải nén/workspace tạm",
             parse_mode="Markdown",
         )
 
@@ -1349,7 +1378,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await f.download_to_memory(buf)
         with open(filepath, "wb") as file_out:
             file_out.write(buf.getvalue())
-        await asyncio.to_thread(cleanup_upload_dir, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, filepath)
+        # Mục 2: giữ tổng dung lượng thư mục upload dưới MAX_UPLOAD_DIR_MB
+        await asyncio.to_thread(enforce_disk_budget, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, [filepath])
         kept = _register_user_file(user_id, filepath)
         await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[File uploaded]: {name}")
         keyboard = [
@@ -1360,7 +1390,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             [InlineKeyboardButton("Hủy tệp hiện tại", callback_data="action_cancel")],
         ]
         await msg_wait.edit_text(
-            f"Đã nhận `{name}` (đang giữ `{len(kept)}` tệp, dùng `/agent <yêu_cầu>`, `/macos` hoặc `/ipa`). Chọn thao tác:",
+            f"Đã nhận `{name}` (giữ `{len(kept)}` tệp, budget `{MAX_UPLOAD_DIR_MB} MB`). Chọn thao tác:",
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown",
         )
@@ -1381,11 +1411,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     filepath = user_files.get(user_id)
 
     if action == "action_cancel":
-        if filepath and os.path.exists(filepath):
-            try:
-                os.remove(filepath)
-            except Exception:
-                pass
+        if filepath:
+            await asyncio.to_thread(cleanup_ipa_artifacts, filepath, False)
+            await asyncio.to_thread(remove_path_safe, filepath)
         if user_id in user_files_list and filepath:
             user_files_list[user_id] = [p for p in user_files_list[user_id] if p != filepath]
         remain = [p for p in user_files_list.get(user_id, []) if os.path.exists(p)]
@@ -1428,6 +1456,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                                 filename=os.path.basename(out_fp),
                                 caption="File xuất ra từ Agent.",
                             )
+                        await _cleanup_after_ipa_job(filepath, out_fp, keep_output=False, protected=[filepath])
             except Exception as e:
                 await query.message.reply_text(f"Lỗi Agent: {e}")
 
@@ -1442,6 +1471,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _reply_md(query.message, report)
         except Exception as e:
             await query.message.reply_text(f"Lỗi soi cấu trúc: {e}")
+        finally:
+            await asyncio.to_thread(cleanup_ipa_artifacts, filepath, False)
 
     elif action == "action_patch":
         if not filepath.lower().endswith(".ipa"):
@@ -1469,6 +1500,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     filename=os.path.basename(out_path),
                     caption="IPA đã chỉnh sửa và đóng gói lại.",
                 )
+            await _cleanup_after_ipa_job(filepath, out_path, keep_output=False, protected=[filepath])
         except Exception as e:
             await query.message.reply_text(f"Lỗi patch: {e}")
 
@@ -1696,15 +1728,19 @@ def main() -> None:
         raise SystemExit("Thiếu BOT_TOKEN")
     cleanup_upload_dir(UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES)
 
-    app = (
+    builder = (
         Application.builder()
         .token(BOT_TOKEN)
         .connect_timeout(15)
         .read_timeout(60)
         .write_timeout(60)
         .pool_timeout(15)
-        .build()
     )
+    if TG_API_SERVER:
+        base = TG_API_SERVER.rstrip("/")
+        builder = builder.base_url(f"{base}/bot").base_file_url(f"{base}/file/bot")
+
+    app = builder.build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("macos", cmd_macos))
