@@ -51,7 +51,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 log = logging.getLogger("mani")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-TG_API_SERVER = os.getenv("TG_API_SERVER", "").strip()
+# Hỗ trợ cả TG_API_SERVER và BOT_API_URL (vd: http://127.0.0.1:8081)
+TG_API_SERVER = (os.getenv("TG_API_SERVER") or os.getenv("BOT_API_URL") or "").strip()
+
 CUSTOM_AI_BASE = os.getenv(
     "CUSTOM_AI_BASE", "https://compiled-muscles-titten-lecture.trycloudflare.com/v1"
 ).strip()
@@ -179,7 +181,6 @@ PROVIDERS: List[Dict[str, Any]] = [
 ]
 PROVIDERS = [p for p in PROVIDERS if p.get("key") and p.get("base")]
 
-# Local Bot API server hỗ trợ tới 2000 MB; Bot API cloud mặc định giới hạn 50 MB
 MAX_TG_DOWNLOAD = (2000 * 1024 * 1024) if TG_API_SERVER else (50 * 1024 * 1024)
 MAX_UPLOAD_DIR_MB = max(50, int(os.getenv("MAX_UPLOAD_DIR_MB", "450")))
 MAX_UPLOAD_DIR_BYTES = MAX_UPLOAD_DIR_MB * 1024 * 1024
@@ -213,8 +214,10 @@ SUPPORTED_DOC_EXTS = (
 
 DATA_DIR = os.getenv("DATA_DIR", "/data")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
+OUTPUT_DIR = os.path.join(DATA_DIR, "output")
 DB_PATH = os.path.join(DATA_DIR, "history.db")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 memory_store = BotMemoryStore(DB_PATH)
 coding_learner = CodingLearner(DB_PATH)
@@ -322,6 +325,7 @@ async def _cleanup_after_ipa_job(
     if output_ipa and keep_output:
         keep_set.append(output_ipa)
     await asyncio.to_thread(enforce_disk_budget, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, keep_set)
+    await asyncio.to_thread(enforce_disk_budget, OUTPUT_DIR, MAX_UPLOAD_DIR_BYTES, [])
 
 
 def _clean_tg_markdown(text: str) -> str:
@@ -586,7 +590,7 @@ def _exec_agent_tool_sync(
 
     if tool_name == "unpack":
         if not fp or not os.path.exists(fp):
-            return "Lỗi: Người dùng chưa gửi tệp nào."
+            return "Lỗi: Chưa có tệp nào đang chọn. Hãy gửi file `.ipa`/`.zip` hoặc dùng `/loadfile`."
         _, info = unpack_ipa_workspace(fp)
         return info
 
@@ -649,7 +653,7 @@ def _exec_agent_tool_sync(
         kws = args.get("keywords")
         kw_list = [str(k) for k in kws] if isinstance(kws, list) and kws else None
         msg_log, out_path = auto_patch_and_repack(
-            fp, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, MAX_UPLOAD_DIR_MB, keywords=kw_list
+            fp, OUTPUT_DIR, MAX_UPLOAD_DIR_BYTES, MAX_UPLOAD_DIR_MB, keywords=kw_list
         )
         if out_path and os.path.exists(out_path):
             produced_files.append(out_path)
@@ -658,7 +662,7 @@ def _exec_agent_tool_sync(
     if tool_name == "pack_ipa":
         if not fp or not os.path.exists(fp):
             return "Lỗi: Chưa có tệp nào đang chọn."
-        ok, info, out_path = pack_workspace_to_ipa(fp, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES)
+        ok, info, out_path = pack_workspace_to_ipa(fp, OUTPUT_DIR, MAX_UPLOAD_DIR_BYTES)
         if ok and out_path and os.path.exists(out_path):
             produced_files.append(out_path)
         return info
@@ -1066,8 +1070,28 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     limit_mb = MAX_TG_DOWNLOAD // (1024 * 1024)
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}* (Chủ nhân / Admin).\n"
-        f"Giới hạn nhận file hiện tại: `{limit_mb} MB` | Budget disk: `{MAX_UPLOAD_DIR_MB} MB`.\n"
-        "Lệnh: `/agent`, `/macos`, `/ipa`, `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
+        f"Giới hạn nhận file: `{limit_mb} MB` | Budget disk: `{MAX_UPLOAD_DIR_MB} MB`.\n"
+        "Lệnh: `/agent`, `/macos`, `/ipa`, `/files`, `/loadfile`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_loadfile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or not await _ensure_admin(update, reply_deny=True):
+        return
+    if not context.args:
+        await update.message.reply_text("Cú pháp: `/loadfile <đường_dẫn_file_trên_server>`", parse_mode="Markdown")
+        return
+    uid = update.effective_user.id
+    target_fp = " ".join(context.args).strip()
+    if not os.path.isfile(target_fp):
+        await update.message.reply_text(f"Không tìm thấy file: `{target_fp}`", parse_mode="Markdown")
+        return
+    await asyncio.to_thread(enforce_disk_budget, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, [target_fp])
+    kept = _register_user_file(uid, target_fp)
+    sz_mb = os.path.getsize(target_fp) / (1024 * 1024)
+    await update.message.reply_text(
+        f"Đã chọn `{os.path.basename(target_fp)}` (`{sz_mb:.1f} MB`, giữ `{len(kept)}` tệp).",
         parse_mode="Markdown",
     )
 
@@ -1143,7 +1167,7 @@ async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id
     fp = user_files.get(uid)
     if not fp or not os.path.exists(fp):
-        await update.message.reply_text("Chưa có tệp nào đang chọn. Gửi file `.ipa`/`.zip` trước.")
+        await update.message.reply_text("Chưa có tệp nào đang chọn. Gửi file `.ipa`/`.zip` hoặc dùng `/loadfile`.")
         return
 
     args = context.args or []
@@ -1179,7 +1203,7 @@ async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         wait_msg = await update.message.reply_text("⏳ Đang đóng gói lại file `.ipa`...")
         card = LiveStatusCard(wait_msg, "Đóng gói IPA", total_steps=2)
         await card.update(step=1, state="Đang nén workspace", log_line=os.path.basename(fp), force=True)
-        ok, info, out_path = await asyncio.to_thread(pack_workspace_to_ipa, fp, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES)
+        ok, info, out_path = await asyncio.to_thread(pack_workspace_to_ipa, fp, OUTPUT_DIR, MAX_UPLOAD_DIR_BYTES)
         await card.update(step=2, state="Hoàn tất" if ok else "Lỗi", log_line=info[:80], done=ok, error=None if ok else info, force=True)
         if ok and out_path and os.path.exists(out_path):
             with open(out_path, "rb") as fh:
@@ -1385,8 +1409,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if doc.file_size and doc.file_size > MAX_TG_DOWNLOAD:
         sz_mb = doc.file_size / (1024 * 1024)
         hint_api = (
-            "Hãy trỏ `TG_API_SERVER` tới Local Bot API server (`--local`) để nâng giới hạn lên 2000 MB, "
-            "hoặc dùng `/run curl -L ...` tải file trực tiếp vào `/data/uploads`."
+            "Hãy trỏ `TG_API_SERVER` / `BOT_API_URL` tới Local Bot API server (`--local`) để nâng giới hạn lên 2000 MB, "
+            "hoặc dùng `/run curl -L ...` tải file trực tiếp vào `/data/uploads` rồi `/loadfile`."
             if not TG_API_SERVER
             else "File vượt quá giới hạn 2000 MB của Local Bot API."
         )
@@ -1524,7 +1548,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             msg_log, out_path = await asyncio.to_thread(
                 auto_patch_and_repack,
                 filepath,
-                UPLOAD_DIR,
+                OUTPUT_DIR,
                 MAX_UPLOAD_DIR_BYTES,
                 MAX_UPLOAD_DIR_MB,
             )
@@ -1707,7 +1731,7 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     cmd = update.message.text.split()[0]
     await update.message.reply_text(
         f"Lệnh `{cmd}` không tồn tại.\n"
-        "Lệnh hỗ trợ: `/agent`, `/macos`, `/ipa`, `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
+        "Lệnh hỗ trợ: `/agent`, `/macos`, `/ipa`, `/files`, `/loadfile`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
 
@@ -1772,6 +1796,7 @@ def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("Thiếu BOT_TOKEN")
     cleanup_upload_dir(UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES)
+    cleanup_upload_dir(OUTPUT_DIR, MAX_UPLOAD_DIR_BYTES)
 
     builder = (
         Application.builder()
@@ -1788,6 +1813,7 @@ def main() -> None:
     app = builder.build()
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("loadfile", cmd_loadfile))
     app.add_handler(CommandHandler("macos", cmd_macos))
     app.add_handler(CommandHandler("agent", cmd_agent))
     app.add_handler(CommandHandler("ipa", cmd_ipa))
