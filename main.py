@@ -51,7 +51,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 log = logging.getLogger("mani")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-# Hỗ trợ cả TG_API_SERVER và BOT_API_URL (vd: http://127.0.0.1:8081)
 TG_API_SERVER = (os.getenv("TG_API_SERVER") or os.getenv("BOT_API_URL") or "").strip()
 
 CUSTOM_AI_BASE = os.getenv(
@@ -187,7 +186,8 @@ MAX_UPLOAD_DIR_BYTES = MAX_UPLOAD_DIR_MB * 1024 * 1024
 MAX_HISTORY = 6
 MAX_REPLY_CHARS = 3800
 MODEL_COOLDOWN_SEC = 120.0
-MAX_AGENT_STEPS = 8
+MAX_AGENT_STEPS = 100
+MAX_DUPLICATE_TOOL_CALLS = 2
 URL_PATTERN = re.compile(r"https?://[^\s<>\"')\]]+")
 
 SUPPORTED_DOC_EXTS = (
@@ -505,7 +505,7 @@ async def _complete_once_json(messages: list) -> str:
                         messages=messages,
                         stream=False,
                         temperature=0.2,
-                        max_tokens=1800,
+                        max_tokens=3500,
                     ),
                     timeout=per_timeout,
                 )
@@ -685,6 +685,14 @@ def _exec_agent_tool_sync(
     return f"Tool `{tool_name}` không tồn tại."
 
 
+def _tool_signature(tool_name: str, args: Dict[str, Any]) -> str:
+    try:
+        norm_args = json.dumps(args or {}, sort_keys=True, ensure_ascii=False)
+    except Exception:
+        norm_args = str(args)
+    return f"{tool_name}:{norm_args}"
+
+
 async def run_agent_task(
     user_id: int,
     goal: str,
@@ -704,7 +712,11 @@ async def run_agent_task(
             user_id,
             os.path.basename(active_fp) if active_fp else None,
         )
-        sys_msg = AGENT_SYSTEM_PROMPT + f"\n\n[TRẠNG THÁI HIỆN TẠI]: {file_hint} | {macos_hint}"
+        sys_msg = (
+            AGENT_SYSTEM_PROMPT
+            + "\n- Khi người dùng yêu cầu xuất, sửa hoặc đóng gói file `.ipa`, hãy thực hiện thao tác rồi gọi `pack_ipa` hoặc `auto_patch_ipa` trước khi trả về `final`."
+            + f"\n\n[TRẠNG THÁI HIỆN TẠI]: {file_hint} | {macos_hint}"
+        )
         if mem_ctx:
             sys_msg += f"\n\n{mem_ctx}"
 
@@ -714,6 +726,7 @@ async def run_agent_task(
         ]
         produced_files: List[str] = []
         trace_lines: List[str] = []
+        repeat_counts: Dict[str, int] = {}
 
         for step in range(1, MAX_AGENT_STEPS + 1):
             if card.cancelled:
@@ -743,6 +756,21 @@ async def run_agent_task(
             tool_name = str(parsed.get("tool", "")).strip()
             args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
             thought = str(parsed.get("thought", "")).strip()
+
+            sig = _tool_signature(tool_name, args)
+            repeat_counts[sig] = repeat_counts.get(sig, 0) + 1
+            if repeat_counts[sig] > MAX_DUPLICATE_TOOL_CALLS:
+                stop_reason = f"Dừng sớm do lặp lại `{tool_name}` với cùng tham số quá {MAX_DUPLICATE_TOOL_CALLS} lần."
+                trace_lines.append(f"{step}. [loop-guard] {stop_reason}")
+                await card.update(
+                    step=step,
+                    state="Dừng chống lặp",
+                    detail=stop_reason,
+                    log_line=stop_reason[:95],
+                    done=True,
+                    force=True,
+                )
+                return f"**Các bước Agent đã thực thi:**\n" + "\n".join(trace_lines) + f"\n\n**Kết quả:**\n{stop_reason}", produced_files
 
             await card.update(
                 step=step,
@@ -1070,7 +1098,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     limit_mb = MAX_TG_DOWNLOAD // (1024 * 1024)
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}* (Chủ nhân / Admin).\n"
-        f"Giới hạn nhận file: `{limit_mb} MB` | Budget disk: `{MAX_UPLOAD_DIR_MB} MB`.\n"
+        f"Giới hạn nhận file: `{limit_mb} MB` | Budget disk: `{MAX_UPLOAD_DIR_MB} MB` | Agent max steps: `{MAX_AGENT_STEPS}`.\n"
         "Lệnh: `/agent`, `/macos`, `/ipa`, `/files`, `/loadfile`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
