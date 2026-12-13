@@ -43,6 +43,7 @@ from ipa_tools import (
     search_in_workspace,
     unpack_ipa_workspace,
 )
+from live_ui import LiveStatusCard
 from memory_tools import BotMemoryStore, extract_explicit_memory_phrases
 from theos_sim import TheosTerminalSimulator
 
@@ -67,7 +68,6 @@ CLOUDFLARE_KEY = os.getenv("CLOUDFLARE_KEY", "").strip()
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
 CLOUDFLARE_AI_MODEL = os.getenv("CLOUDFLARE_AI_MODEL", "@cf/meta/llama-3.1-8b-instruct").strip()
 
-# Môi trường macOS runner (GitHub Actions macOS)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 MACOS_REPO = os.getenv("MACOS_REPO", "").strip()
 MACOS_WORKFLOW = os.getenv("MACOS_WORKFLOW", "macos_build.yml").strip()
@@ -179,8 +179,8 @@ PROVIDERS: List[Dict[str, Any]] = [
 ]
 PROVIDERS = [p for p in PROVIDERS if p.get("key") and p.get("base")]
 
-MAX_TG_DOWNLOAD = 50 * 1024 * 1024
-# Mục 2: Đặt thấp hơn dung lượng disk thực tế (vd disk ~1GB -> đặt 450MB để chừa chỗ giải nén & đóng gói)
+# Local Bot API server hỗ trợ tới 2000 MB; Bot API cloud mặc định giới hạn 50 MB
+MAX_TG_DOWNLOAD = (2000 * 1024 * 1024) if TG_API_SERVER else (50 * 1024 * 1024)
 MAX_UPLOAD_DIR_MB = max(50, int(os.getenv("MAX_UPLOAD_DIR_MB", "450")))
 MAX_UPLOAD_DIR_BYTES = MAX_UPLOAD_DIR_MB * 1024 * 1024
 MAX_HISTORY = 6
@@ -264,6 +264,7 @@ user_locks: Dict[int, asyncio.Lock] = {}
 user_skills: Dict[int, str] = {}
 user_files: Dict[int, str] = {}
 user_files_list: Dict[int, List[str]] = {}
+active_live_cards: Dict[int, LiveStatusCard] = {}
 
 
 def _get_http_client() -> httpx.AsyncClient:
@@ -313,7 +314,6 @@ async def _cleanup_after_ipa_job(
     keep_output: bool = False,
     protected: Optional[Iterable[str]] = None,
 ) -> None:
-    """Mục 2: Dọn thư mục tạm/workspace, xóa file output sau khi gửi và giữ tổng dung lượng dưới MAX_UPLOAD_DIR_MB."""
     await asyncio.to_thread(cleanup_ipa_artifacts, source_ipa, keep_workspaces=False)
     if output_ipa and not keep_output:
         await asyncio.to_thread(remove_path_safe, output_ipa)
@@ -684,67 +684,87 @@ def _exec_agent_tool_sync(
 async def run_agent_task(
     user_id: int,
     goal: str,
-    status_msg: Any,
+    card: LiveStatusCard,
 ) -> Tuple[str, List[str]]:
-    active_fp = user_files.get(user_id)
-    file_hint = (
-        f"Tệp đang chọn của user: `{os.path.basename(active_fp)}` (đường dẫn: `{active_fp}`)"
-        if active_fp and os.path.exists(active_fp)
-        else "Hiện user chưa chọn tệp nào."
-    )
-    macos_hint = f"macOS runner configured: {bool(GITHUB_TOKEN and MACOS_REPO)} (repo={MACOS_REPO or 'none'})"
-    mem_ctx = await asyncio.to_thread(
-        memory_store.build_memory_context,
-        user_id,
-        os.path.basename(active_fp) if active_fp else None,
-    )
-    sys_msg = AGENT_SYSTEM_PROMPT + f"\n\n[TRẠNG THÁI HIỆN TẠI]: {file_hint} | {macos_hint}"
-    if mem_ctx:
-        sys_msg += f"\n\n{mem_ctx}"
-
-    agent_messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": sys_msg},
-        {"role": "user", "content": goal},
-    ]
-    produced_files: List[str] = []
-    trace_lines: List[str] = []
-
-    for step in range(1, MAX_AGENT_STEPS + 1):
-        await _edit_md(status_msg, f"**[AGENT]** Đang suy nghĩ bước `{step}/{MAX_AGENT_STEPS}`...")
-        raw_resp = await _complete_once_json(agent_messages)
-        parsed = _extract_json_obj(raw_resp)
-        if not parsed:
-            clean_fallback = _clean_tg_markdown(raw_resp)
-            return clean_fallback or "Agent kết thúc.", produced_files
-
-        if "final" in parsed:
-            final_text = _clean_tg_markdown(str(parsed.get("final", "")))
-            if trace_lines:
-                summary_steps = "\n".join(trace_lines)
-                return f"**Các bước Agent đã thực thi:**\n{summary_steps}\n\n**Kết quả:**\n{final_text}", produced_files
-            return final_text, produced_files
-
-        tool_name = str(parsed.get("tool", "")).strip()
-        args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
-        thought = str(parsed.get("thought", "")).strip()
-
-        await _edit_md(
-            status_msg,
-            f"**[AGENT Bước {step}/{MAX_AGENT_STEPS}]** Chạy `{tool_name}`...\n_{thought}_",
+    active_live_cards[user_id] = card
+    try:
+        active_fp = user_files.get(user_id)
+        file_hint = (
+            f"Tệp đang chọn của user: `{os.path.basename(active_fp)}` (đường dẫn: `{active_fp}`)"
+            if active_fp and os.path.exists(active_fp)
+            else "Hiện user chưa chọn tệp nào."
         )
-        tool_out = await asyncio.to_thread(_exec_agent_tool_sync, user_id, tool_name, args, produced_files)
-        trace_lines.append(f"{step}. `{tool_name}` -> {tool_out.splitlines()[0][:100]}")
-
-        agent_messages.append({"role": "assistant", "content": raw_resp})
-        agent_messages.append(
-            {
-                "role": "user",
-                "content": f"[OBSERVATION từ `{tool_name}`]:\n{tool_out}\n\nHãy quyết định bước tiếp theo hoặc trả về `final`.",
-            }
+        macos_hint = f"macOS runner configured: {bool(GITHUB_TOKEN and MACOS_REPO)} (repo={MACOS_REPO or 'none'})"
+        mem_ctx = await asyncio.to_thread(
+            memory_store.build_memory_context,
+            user_id,
+            os.path.basename(active_fp) if active_fp else None,
         )
+        sys_msg = AGENT_SYSTEM_PROMPT + f"\n\n[TRẠNG THÁI HIỆN TẠI]: {file_hint} | {macos_hint}"
+        if mem_ctx:
+            sys_msg += f"\n\n{mem_ctx}"
 
-    summary_steps = "\n".join(trace_lines)
-    return f"**Agent đã đạt giới hạn {MAX_AGENT_STEPS} bước:**\n{summary_steps}", produced_files
+        agent_messages: List[Dict[str, Any]] = [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": goal},
+        ]
+        produced_files: List[str] = []
+        trace_lines: List[str] = []
+
+        for step in range(1, MAX_AGENT_STEPS + 1):
+            if card.cancelled:
+                await card.update(step=step, state="Đã dừng", force=True)
+                return f"**Agent đã dừng ở bước {step}/{MAX_AGENT_STEPS}.**", produced_files
+
+            await card.update(step=step, state="Đang suy nghĩ", detail=f"Phân tích bước {step}/{MAX_AGENT_STEPS}")
+            raw_resp = await _complete_once_json(agent_messages)
+            if card.cancelled:
+                await card.update(step=step, state="Đã dừng", force=True)
+                return f"**Agent đã dừng ở bước {step}/{MAX_AGENT_STEPS}.**", produced_files
+
+            parsed = _extract_json_obj(raw_resp)
+            if not parsed:
+                clean_fallback = _clean_tg_markdown(raw_resp)
+                await card.update(step=step, state="Hoàn tất", done=True, force=True)
+                return clean_fallback or "Agent kết thúc.", produced_files
+
+            if "final" in parsed:
+                final_text = _clean_tg_markdown(str(parsed.get("final", "")))
+                await card.update(step=step, state="Hoàn tất", log_line="Hoàn tất nhiệm vụ", done=True, force=True)
+                if trace_lines:
+                    summary_steps = "\n".join(trace_lines)
+                    return f"**Các bước Agent đã thực thi:**\n{summary_steps}\n\n**Kết quả:**\n{final_text}", produced_files
+                return final_text, produced_files
+
+            tool_name = str(parsed.get("tool", "")).strip()
+            args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
+            thought = str(parsed.get("thought", "")).strip()
+
+            await card.update(
+                step=step,
+                state=f"Chạy {tool_name}",
+                detail=thought,
+                log_line=f"B{step} [{tool_name}] {thought[:70]}",
+                force=True,
+            )
+            tool_out = await asyncio.to_thread(_exec_agent_tool_sync, user_id, tool_name, args, produced_files)
+            first_line = tool_out.splitlines()[0][:95] if tool_out else "ok"
+            trace_lines.append(f"{step}. `{tool_name}` -> {first_line}")
+            await card.update(step=step, log_line=f"↳ {first_line}")
+
+            agent_messages.append({"role": "assistant", "content": raw_resp})
+            agent_messages.append(
+                {
+                    "role": "user",
+                    "content": f"[OBSERVATION từ `{tool_name}`]:\n{tool_out}\n\nHãy quyết định bước tiếp theo hoặc trả về `final`.",
+                }
+            )
+
+        await card.update(step=MAX_AGENT_STEPS, state="Đạt giới hạn bước", done=True, force=True)
+        summary_steps = "\n".join(trace_lines)
+        return f"**Agent đã đạt giới hạn {MAX_AGENT_STEPS} bước:**\n{summary_steps}", produced_files
+    finally:
+        active_live_cards.pop(user_id, None)
 
 
 def _to_data_url(data: bytes, mime: str) -> str:
@@ -1043,9 +1063,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if not await _ensure_admin(update, reply_deny=True):
         return
+    limit_mb = MAX_TG_DOWNLOAD // (1024 * 1024)
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}* (Chủ nhân / Admin).\n"
-        f"Ngưỡng dọn bộ nhớ upload: `{MAX_UPLOAD_DIR_MB} MB`.\n"
+        f"Giới hạn nhận file hiện tại: `{limit_mb} MB` | Budget disk: `{MAX_UPLOAD_DIR_MB} MB`.\n"
         "Lệnh: `/agent`, `/macos`, `/ipa`, `/files`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
@@ -1091,13 +1112,12 @@ async def cmd_agent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id
     goal = " ".join(context.args).strip()
     async with _lock(uid):
-        status_msg = await update.message.reply_text("**[AGENT]** Đang khởi chạy...")
+        status_msg = await update.message.reply_text("⏳ Đang khởi tạo Agent...")
+        card = LiveStatusCard(status_msg, "Agent Pipeline", total_steps=MAX_AGENT_STEPS)
+        await card.update(step=0, state="Đang khởi chạy", log_line=f"Mục tiêu: {goal[:75]}", force=True)
         try:
-            report, files_out = await run_agent_task(uid, goal, status_msg)
-            chunks = _split(_clean_tg_markdown(report))
-            await _edit_md(status_msg, chunks[0])
-            for c in chunks[1:]:
-                await _reply_md(update.message, c)
+            report, files_out = await run_agent_task(uid, goal, card)
+            await _reply_md(update.message, report)
             active_fp = user_files.get(uid) or ""
             for out_fp in files_out:
                 if os.path.exists(out_fp):
@@ -1114,7 +1134,7 @@ async def cmd_agent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await asyncio.to_thread(memory_store.save_message, uid, "user", f"[Agent]: {goal}")
             await asyncio.to_thread(memory_store.save_message, uid, "assistant", report[:2000])
         except Exception as e:
-            await _edit_md(status_msg, f"Lỗi Agent: {e}")
+            await card.update(state="Lỗi", error=str(e), force=True)
 
 
 async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1156,9 +1176,11 @@ async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         cleaned = await asyncio.to_thread(cleanup_ipa_artifacts, fp, False)
         await _reply_md(update.message, f"Đã dọn thư mục tạm/workspace: `{', '.join(cleaned) or 'không có'}`.")
     elif sub == "pack":
-        wait_msg = await update.message.reply_text("Đang đóng gói lại file `.ipa`...")
+        wait_msg = await update.message.reply_text("⏳ Đang đóng gói lại file `.ipa`...")
+        card = LiveStatusCard(wait_msg, "Đóng gói IPA", total_steps=2)
+        await card.update(step=1, state="Đang nén workspace", log_line=os.path.basename(fp), force=True)
         ok, info, out_path = await asyncio.to_thread(pack_workspace_to_ipa, fp, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES)
-        await _edit_md(wait_msg, info)
+        await card.update(step=2, state="Hoàn tất" if ok else "Lỗi", log_line=info[:80], done=ok, error=None if ok else info, force=True)
         if ok and out_path and os.path.exists(out_path):
             with open(out_path, "rb") as fh:
                 await context.bot.send_document(
@@ -1207,8 +1229,8 @@ async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lines = ["**Danh sách tệp trong phiên (gõ `/files <stt>` để chọn tệp chính):**\n"]
     for i, fp in enumerate(items, start=1):
         mark = " *(đang chọn)*" if fp == active else ""
-        sz_kb = os.path.getsize(fp) / 1024.0
-        lines.append(f"{i}. `{os.path.basename(fp)}` (`{sz_kb:.1f} KB`){mark}")
+        sz_mb = os.path.getsize(fp) / (1024 * 1024)
+        lines.append(f"{i}. `{os.path.basename(fp)}` (`{sz_mb:.1f} MB`){mark}")
     await _reply_md(update.message, "\n".join(lines))
 
 
@@ -1359,29 +1381,36 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
+    limit_mb = MAX_TG_DOWNLOAD // (1024 * 1024)
     if doc.file_size and doc.file_size > MAX_TG_DOWNLOAD:
         sz_mb = doc.file_size / (1024 * 1024)
+        hint_api = (
+            "Hãy trỏ `TG_API_SERVER` tới Local Bot API server (`--local`) để nâng giới hạn lên 2000 MB, "
+            "hoặc dùng `/run curl -L ...` tải file trực tiếp vào `/data/uploads`."
+            if not TG_API_SERVER
+            else "File vượt quá giới hạn 2000 MB của Local Bot API."
+        )
         await msg.reply_text(
-            f"Tệp `{name}` nặng `{sz_mb:.1f} MB`, vượt giới hạn tải trực tiếp `50 MB` của Telegram Bot API.",
+            f"Tệp `{name}` nặng `{sz_mb:.1f} MB`, vượt giới hạn `{limit_mb} MB` hiện tại.\n{hint_api}",
             parse_mode="Markdown",
         )
         return
 
-    msg_wait = await msg.reply_text(f"Đang tải `{name}`...", parse_mode="Markdown")
+    msg_wait = await msg.reply_text(f"⏳ Đang nhận `{name}`...", parse_mode="Markdown")
+    card = LiveStatusCard(msg_wait, f"Nhận tệp: {name}", total_steps=2)
+    await card.update(step=1, state="Đang tải về server", log_line=f"File: {name}", force=True)
     try:
         f = await context.bot.get_file(doc.file_id)
         if f.file_size and f.file_size > MAX_TG_DOWNLOAD:
-            await msg_wait.edit_text("Tệp vượt quá giới hạn 50MB của Telegram Bot API.")
+            await card.update(state="Vượt giới hạn", error=f"File > {limit_mb} MB", force=True)
             return
         filepath = os.path.join(UPLOAD_DIR, f"{user_id}_{int(time.time())}_{name}")
-        buf = io.BytesIO()
-        await f.download_to_memory(buf)
-        with open(filepath, "wb") as file_out:
-            file_out.write(buf.getvalue())
-        # Mục 2: giữ tổng dung lượng thư mục upload dưới MAX_UPLOAD_DIR_MB
+        await f.download_to_drive(custom_path=filepath)
+        await card.update(step=2, state="Đang lưu & dọn budget", log_line=f"Đã lưu -> {os.path.basename(filepath)}", force=True)
         await asyncio.to_thread(enforce_disk_budget, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, [filepath])
         kept = _register_user_file(user_id, filepath)
         await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[File uploaded]: {name}")
+
         keyboard = [
             [InlineKeyboardButton("Chạy Agent mổ & xử lý file", callback_data="action_agent")],
             [InlineKeyboardButton("Soi cấu trúc tệp", callback_data="action_inspect")],
@@ -1389,13 +1418,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             [InlineKeyboardButton("Quét tìm Key/URL", callback_data="action_scan")],
             [InlineKeyboardButton("Hủy tệp hiện tại", callback_data="action_cancel")],
         ]
+        sz_mb = os.path.getsize(filepath) / (1024 * 1024)
         await msg_wait.edit_text(
-            f"Đã nhận `{name}` (giữ `{len(kept)}` tệp, budget `{MAX_UPLOAD_DIR_MB} MB`). Chọn thao tác:",
+            f"✅ Đã nhận `{name}` (`{sz_mb:.1f} MB`, giữ `{len(kept)}` tệp, budget `{MAX_UPLOAD_DIR_MB} MB`). Chọn thao tác:",
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown",
         )
     except Exception as e:
-        await msg_wait.edit_text(f"Lỗi tải file: {e}")
+        await card.update(state="Lỗi tải file", error=str(e), force=True)
 
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1408,6 +1438,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await query.answer()
     user_id = update.effective_user.id
     action = query.data
+
+    if action == "live_stop":
+        card = active_live_cards.get(user_id)
+        if card:
+            card.request_stop()
+            await card.update(state="Đang dừng", log_line="Admin bấm nút Dừng", force=True)
+        else:
+            await query.edit_message_text("🛑 Tác vụ đã kết thúc hoặc không còn chạy.")
+        return
+
     filepath = user_files.get(user_id)
 
     if action == "action_cancel":
@@ -1436,17 +1476,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     if action == "action_agent":
         async with _lock(user_id):
-            await query.edit_message_text("**[AGENT]** Đang tự mổ file và phân tích...")
+            card = LiveStatusCard(query.message, f"Agent: {app_key}", total_steps=MAX_AGENT_STEPS)
+            await card.update(step=0, state="Đang khởi chạy", log_line="Bắt đầu mổ & phân tích file", force=True)
             try:
                 goal = (
                     "Hãy giải nén tệp đang chọn vào workspace, liệt kê các file quan trọng, "
                     "tìm các chuỗi/hàm liên quan đến license/key/auth và báo cáo chi tiết cấu trúc cho anh Nghĩa."
                 )
-                report, files_out = await run_agent_task(user_id, goal, query.message)
-                chunks = _split(_clean_tg_markdown(report))
-                await _edit_md(query.message, chunks[0])
-                for c in chunks[1:]:
-                    await _reply_md(query.message, c)
+                report, files_out = await run_agent_task(user_id, goal, card)
+                await _reply_md(query.message, report)
                 for out_fp in files_out:
                     if os.path.exists(out_fp):
                         with open(out_fp, "rb") as fh:
@@ -1458,19 +1496,21 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                             )
                         await _cleanup_after_ipa_job(filepath, out_fp, keep_output=False, protected=[filepath])
             except Exception as e:
-                await query.message.reply_text(f"Lỗi Agent: {e}")
+                await card.update(state="Lỗi Agent", error=str(e), force=True)
 
     elif action == "action_inspect":
-        await query.edit_message_text("Đang soi cấu trúc tệp...")
+        card = LiveStatusCard(query.message, f"Soi cấu trúc: {app_key}", total_steps=2)
+        await card.update(step=1, state="Đang soi cấu trúc", log_line=app_key, force=True)
         try:
             report = await asyncio.to_thread(inspect_any_file_or_archive, filepath)
+            await card.update(step=2, state="Hoàn tất", log_line="Đã đọc xong cấu trúc", done=True, force=True)
             first_line = report.splitlines()[1] if len(report.splitlines()) > 1 else report[:200]
             await asyncio.to_thread(memory_store.add_app_note, user_id, app_key, f"Đã soi: {first_line}")
             await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[Inspect file]: {app_key}")
             await asyncio.to_thread(memory_store.save_message, user_id, "assistant", report[:2000])
             await _reply_md(query.message, report)
         except Exception as e:
-            await query.message.reply_text(f"Lỗi soi cấu trúc: {e}")
+            await card.update(state="Lỗi soi cấu trúc", error=str(e), force=True)
         finally:
             await asyncio.to_thread(cleanup_ipa_artifacts, filepath, False)
 
@@ -1478,7 +1518,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if not filepath.lower().endswith(".ipa"):
             await query.message.reply_text("Auto Patch IPA chỉ áp dụng cho file `.ipa`.")
             return
-        await query.edit_message_text("Đang mổ, patch binary và đóng gói lại IPA...")
+        card = LiveStatusCard(query.message, f"Auto Patch IPA: {app_key}", total_steps=3)
+        await card.update(step=1, state="Đang giải nén & patch", log_line=app_key, force=True)
         try:
             msg_log, out_path = await asyncio.to_thread(
                 auto_patch_and_repack,
@@ -1487,12 +1528,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 MAX_UPLOAD_DIR_BYTES,
                 MAX_UPLOAD_DIR_MB,
             )
+            await card.update(step=2, state="Đang xuất IPA", log_line=msg_log.splitlines()[0][:80] if msg_log else "Done", force=True)
             summary_note = msg_log.splitlines()[0] if msg_log else "Đã chạy patch IPA"
             await asyncio.to_thread(memory_store.add_app_note, user_id, app_key, f"Patch: {summary_note}")
             if not out_path:
+                await card.update(step=3, state="Hoàn tất", log_line="Không có file output", done=True, force=True)
                 await _reply_md(query.message, msg_log)
                 return
-            await _edit_md(query.message, msg_log)
+            await card.update(step=3, state="Đang gửi IPA", log_line=os.path.basename(out_path), done=True, force=True)
             with open(out_path, "rb") as f:
                 await context.bot.send_document(
                     chat_id=query.message.chat_id,
@@ -1502,23 +1545,25 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 )
             await _cleanup_after_ipa_job(filepath, out_path, keep_output=False, protected=[filepath])
         except Exception as e:
-            await query.message.reply_text(f"Lỗi patch: {e}")
+            await card.update(state="Lỗi patch", error=str(e), force=True)
 
     elif action == "action_scan":
         if not filepath.lower().endswith(".ipa"):
             await query.message.reply_text("Quét sâu IPA chỉ áp dụng cho file `.ipa`.")
             return
-        await query.edit_message_text("Đang giải nén và quét...")
+        card = LiveStatusCard(query.message, f"Quét sâu IPA: {app_key}", total_steps=2)
+        await card.update(step=1, state="Đang quét chuỗi & URL", log_line=app_key, force=True)
         try:
             extract_dir, err_or_app = await asyncio.to_thread(extract_ipa, filepath)
             if not extract_dir:
-                await query.message.reply_text(err_or_app)
+                await card.update(state="Lỗi giải nén", error=err_or_app, force=True)
                 return
             scan_result = await asyncio.to_thread(deep_scan_for_keys, extract_dir)
+            await card.update(step=2, state="Hoàn tất", log_line="Đã quét xong", done=True, force=True)
             await asyncio.to_thread(memory_store.add_app_note, user_id, app_key, "Đã quét chuỗi key/URL/dylib")
             await _reply_md(query.message, scan_result)
         except Exception as e:
-            await query.message.reply_text(f"Lỗi quét: {e}")
+            await card.update(state="Lỗi quét", error=str(e), force=True)
 
 
 async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1557,11 +1602,11 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 return
 
     if not need_vision or not image_urls:
-        await msg.reply_text("Không tải được dữ liệu ảnh/video (có thể file lớn hơn 50MB).")
+        await msg.reply_text("Không tải được dữ liệu ảnh/video (có thể file vượt giới hạn hiện tại).")
         return
 
     async with _lock(user_id):
-        placeholder = await msg.reply_text("Đang phân tích...")
+        placeholder = await msg.reply_text("⏳ Đang phân tích...")
         ipa_ctx = ""
         try:
             prompt_text = raw_caption or "Phân tích gọn nội dung ảnh/video này."
@@ -1608,7 +1653,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     prompt_text = msg.text.strip()
 
     async with _lock(user_id):
-        placeholder = await msg.reply_text("Đang xử lý...")
+        placeholder = await msg.reply_text("⏳ Đang xử lý...")
         ipa_ctx = ""
         try:
             saved_ws_files = await asyncio.to_thread(theos_sim.auto_save_code_from_message, user_id, prompt_text)
@@ -1622,7 +1667,7 @@ async def chat_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
             has_url = bool(URL_PATTERN.search(prompt_text))
             if has_url:
-                await _edit_md(placeholder, "Đang đọc link...")
+                await _edit_md(placeholder, "⏳ Đang đọc link...")
             enriched = await _enrich_with_links(prompt_text)
 
             active_file = user_files.get(user_id)
@@ -1759,7 +1804,7 @@ def main() -> None:
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("run", cmd_run))
     app.add_handler(CallbackQueryHandler(skill_button, pattern="^skill_"))
-    app.add_handler(CallbackQueryHandler(button_handler, pattern="^action_"))
+    app.add_handler(CallbackQueryHandler(button_handler, pattern="^(action_|live_stop)"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION, handle_media))
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
