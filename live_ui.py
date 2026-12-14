@@ -105,4 +105,4 @@ class LiveStatusCard:
                 try:
                     await self.msg.edit_text(rendered, reply_markup=markup)
                 except Exception:
-                    pass
+                    pass 
