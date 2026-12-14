@@ -309,4 +309,4 @@ class TheosTerminalSimulator:
                 break
         if not entries:
             return ""
-        return "[THEOS WORKSPACE FILES]: " + ", ".join(entries)
+        return "[THEOS WORKSPACE FILES]: " + ", ".join(entries) 
