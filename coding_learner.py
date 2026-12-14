@@ -267,4 +267,4 @@ class CodingLearner:
         for s in suggestions:
             lines.append(f"- {s}")
 
-        return "\n".join(lines)
+        return "\n".join(lines) 
