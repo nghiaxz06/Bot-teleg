@@ -55,6 +55,7 @@ def cfg(name: str, default: Any = None) -> Any:
 BOT_TOKEN: str = str(cfg("BOT_TOKEN", "")).strip()
 RAW_TG_API_SERVER: str = str(cfg("TG_API_SERVER", "https://api.telegram.org")).strip().rstrip("/")
 DEFAULT_TG_API: str = "https://api.telegram.org"
+DEFAULT_GEMINI_MODEL: str = "gemini-3.8-flash"
 
 BASE_DATA_DIR = Path("/data") if Path("/data").exists() and os.access("/data", os.W_OK) else Path("./workspace")
 UPLOAD_DIR = BASE_DATA_DIR / "uploads"
@@ -92,6 +93,13 @@ CODE_EXTENSIONS = {
 ACTIVE_API_SERVER: str = DEFAULT_TG_API
 MAX_FILE_MB: int = 50
 START_TIME: float = time.time()
+
+
+def normalize_model_name(raw_model: str) -> str:
+    m = (raw_model or "").strip()
+    if not m or m in ("gemini-2.0-flash", "models/gemini-2.0-flash", "gemini-1.5-flash"):
+        return DEFAULT_GEMINI_MODEL
+    return m
 
 
 # ==============================================================================
@@ -133,29 +141,35 @@ class StateStore:
                 )
                 """
             )
+            # Nâng cấp tự động các chat đang lưu model cũ gemini-2.0-flash
+            conn.execute(
+                "UPDATE chat_settings SET model = ? WHERE model IN ('', 'gemini-2.0-flash', 'models/gemini-2.0-flash')",
+                (DEFAULT_GEMINI_MODEL,),
+            )
 
     def get_settings(self, chat_id: int) -> Dict[str, Any]:
-        default_model = str(cfg("MODEL", cfg("DEFAULT_MODEL", "gemini-2.0-flash")))
+        env_default = normalize_model_name(str(cfg("MODEL", cfg("DEFAULT_MODEL", DEFAULT_GEMINI_MODEL))))
         with self._conn() as conn:
             row = conn.execute("SELECT * FROM chat_settings WHERE chat_id = ?", (chat_id,)).fetchone()
             if not row:
                 conn.execute(
                     "INSERT INTO chat_settings (chat_id, model, persona, system_prompt, temperature, stream, active_file) "
                     "VALUES (?, ?, 'coder', '', 0.4, 0, '')",
-                    (chat_id, default_model),
+                    (chat_id, env_default),
                 )
                 return {
                     "chat_id": chat_id,
-                    "model": default_model,
+                    "model": env_default,
                     "persona": "coder",
                     "system_prompt": "",
                     "temperature": 0.4,
                     "stream": False,
                     "active_file": "",
                 }
+            current_model = normalize_model_name(row["model"] or env_default)
             return {
                 "chat_id": row["chat_id"],
-                "model": row["model"] or default_model,
+                "model": current_model,
                 "persona": row["persona"] or "coder",
                 "system_prompt": row["system_prompt"] or "",
                 "temperature": float(row["temperature"] if row["temperature"] is not None else 0.4),
@@ -240,7 +254,7 @@ async def detect_api_server(session: aiohttp.ClientSession) -> Tuple[str, int]:
 
 
 # ==============================================================================
-# 3. GIAO TIẾP TELEGRAM BOT API & TẢI TỆP QUA CỔNG 8082
+# 3. GIAO TIẾP TELEGRAM BOT API (TẢI & GỬI TỆP LỚN LÊN TỚI 2000 MB)
 # ==============================================================================
 async def tg_call(
     session: aiohttp.ClientSession,
@@ -331,11 +345,11 @@ async def send_document(
     if caption:
         form.add_field("caption", caption[:1024])
     with open(file_path, "rb") as f:
-        form.add_field("document", f, filename=file_path.name)
-        async with session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=600)) as resp:
+        form.add_field("document", f, filename=file_path.name, content_type="application/octet-stream")
+        async with session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=1200)) as resp:
             if resp.status != 200:
                 body = await resp.text()
-                raise RuntimeError(f"Gửi tệp thất bại (HTTP {resp.status}): {body[:200]}")
+                raise RuntimeError(f"Gửi tệp thất bại (HTTP {resp.status}): {body[:250]}")
 
 
 async def download_tg_file(
@@ -391,12 +405,12 @@ async def download_tg_file(
 
 
 # ==============================================================================
-# 4. KẾT NỐI LLM ĐA NGUỒN
+# 4. KẾT NỐI LLM ĐA NGUỒN (MẶC ĐỊNH GEMINI-3.8-FLASH)
 # ==============================================================================
 def _resolve_llm_credentials(model_name: str) -> Tuple[str, str, str]:
     base_url = str(cfg("LLM_BASE_URL", "")).strip().rstrip("/")
     api_key = str(cfg("LLM_API_KEY", "")).strip()
-    model = model_name.strip() or str(cfg("MODEL", "gemini-2.0-flash"))
+    model = normalize_model_name(model_name)
 
     if base_url and api_key:
         return base_url, api_key, model
@@ -415,10 +429,10 @@ def _resolve_llm_credentials(model_name: str) -> Tuple[str, str, str]:
         if sambanova_key:
             return "https://api.sambanova.ai/v1", sambanova_key, "DeepSeek-V3-0324"
         if gemini_key:
-            return "https://generativelanguage.googleapis.com/v1beta/openai", gemini_key, "gemini-2.0-flash"
+            return "https://generativelanguage.googleapis.com/v1beta/openai", gemini_key, DEFAULT_GEMINI_MODEL
 
     if gemini_key:
-        return "https://generativelanguage.googleapis.com/v1beta/openai", gemini_key, "gemini-2.0-flash"
+        return "https://generativelanguage.googleapis.com/v1beta/openai", gemini_key, DEFAULT_GEMINI_MODEL
     if sambanova_key:
         return "https://api.sambanova.ai/v1", sambanova_key, "Meta-Llama-3.3-70B-Instruct"
     if openai_key:
@@ -464,7 +478,7 @@ async def ask_llm(
                     res = fn(**kwargs) if kwargs else fn(user_text)
                     if inspect.isawaitable(res):
                         res = await res
-                    if isinstance(res, str) and res.strip() and "401" not in res:
+                    if isinstance(res, str) and res.strip() and "401" not in res and "404" not in res:
                         return res.strip()
                 except Exception as exc:
                     logger.warning("llm.%s lỗi (%s), chuyển sang client dự phòng.", fn_name, exc)
@@ -510,7 +524,7 @@ async def ask_llm(
 
 
 # ==============================================================================
-# 5. BỘ CÔNG CỤ REVERSE ENGINEERING (/ipa, /apk, /run, /theos, /files)
+# 5. BỘ CÔNG CỤ REVERSE ENGINEERING (/ipa, /apk, /run, /theos, /files, /sendfile)
 # ==============================================================================
 async def run_shell(cmd: str, cwd: Optional[Path] = None, timeout: int = 120) -> str:
     proc = await asyncio.create_subprocess_shell(
@@ -528,7 +542,8 @@ async def run_shell(cmd: str, cwd: Optional[Path] = None, timeout: int = 120) ->
     return text or f"(Đã chạy xong, exit code = {proc.returncode})"
 
 
-async def handle_ipa_command(chat_id: int, args: str) -> str:
+async def handle_ipa_command(chat_id: int, args: str) -> Tuple[str, Optional[Path]]:
+    """Trả về (thông_báo, đường_dẫn_file_cần_xuất_nếu_có)."""
     st = store.get_settings(chat_id)
     active = Path(st["active_file"]) if st["active_file"] else None
     parts = args.strip().split(maxsplit=1)
@@ -541,12 +556,12 @@ async def handle_ipa_command(chat_id: int, args: str) -> str:
             if inspect.isawaitable(res):
                 res = await res
             if res:
-                return str(res)
+                return str(res), None
         except Exception as exc:
             logger.warning("tools.ipa_command lỗi: %s", exc)
 
     if not active or not active.exists():
-        return "❌ Chưa có tệp `.ipa` nào được nạp. Hãy gửi tệp `.ipa` hoặc dùng `/loadfile <path>`."
+        return "❌ Chưa có tệp `.ipa` nào được nạp. Hãy gửi tệp `.ipa` hoặc dùng `/loadfile <path>`.", None
 
     work_dir = EXTRACT_DIR / active.stem
 
@@ -554,30 +569,30 @@ async def handle_ipa_command(chat_id: int, args: str) -> str:
         if work_dir.exists():
             shutil.rmtree(work_dir, ignore_errors=True)
         work_dir.mkdir(parents=True, exist_ok=True)
-        out = await run_shell(f'unzip -q -o "{active}" -d "{work_dir}"', timeout=180)
-        return f"✅ Đã giải nén `{active.name}` vào `{work_dir}`\n{out}"
+        out = await run_shell(f'unzip -q -o "{active}" -d "{work_dir}"', timeout=240)
+        return f"✅ Đã giải nén `{active.name}` vào `{work_dir}`\n{out}", None
 
     if sub == "ls":
         if not work_dir.exists():
             out = await run_shell(f'unzip -l "{active}" | head -n 45')
-            return f"📦 Danh sách file bên trong `{active.name}`:\n{out}"
+            return f"📦 Danh sách file bên trong `{active.name}`:\n{out}", None
         out = await run_shell(f'find "{work_dir}" -maxdepth 4')
-        return f"📂 Cấu trúc thư mục `{work_dir.name}`:\n{out[:3500]}"
+        return f"📂 Cấu trúc thư mục `{work_dir.name}`:\n{out[:3500]}", None
 
     if sub == "grep":
         if not rest:
-            return "Cú pháp: `/ipa grep <chuỗi_cần_tìm>`"
+            return "Cú pháp: `/ipa grep <chuỗi_cần_tìm>`", None
         if not work_dir.exists():
-            return "⚠️ Hãy chạy `/ipa unpack` trước khi grep."
+            return "⚠️ Hãy chạy `/ipa unpack` trước khi grep.", None
         out = await run_shell(f'grep -rnI --binary-files=without-match -E "{rest}" "{work_dir}" | head -n 40')
-        return f"🔍 Kết quả grep `{rest}`:\n{out[:3500]}"
+        return f"🔍 Kết quả grep `{rest}`:\n{out[:3500]}", None
 
     if sub == "scan":
         if not work_dir.exists():
-            await run_shell(f'unzip -q -o "{active}" -d "{work_dir}"', timeout=180)
+            await run_shell(f'unzip -q -o "{active}" -d "{work_dir}"', timeout=240)
         app_dirs = list((work_dir / "Payload").glob("*.app")) if (work_dir / "Payload").exists() else []
         if not app_dirs:
-            return "❌ Không tìm thấy thư mục `Payload/*.app` bên trong IPA."
+            return "❌ Không tìm thấy thư mục `Payload/*.app` bên trong IPA.", None
         app_dir = app_dirs[0]
         binary_name = app_dir.stem
         binary_path = app_dir / binary_name
@@ -591,17 +606,18 @@ async def handle_ipa_command(chat_id: int, args: str) -> str:
             f"• App Bundle: `{app_dir.name}`\n"
             f"• Binary: `{binary_path.name}` ({round(binary_path.stat().st_size / (1024 * 1024), 2)} MB)\n"
             f"• Kiến trúc: {file_info}\n"
-            f"• Frameworks:\n{frameworks[:2500]}"
+            f"• Frameworks:\n{frameworks[:2500]}",
+            None,
         )
 
     if sub == "patch":
         if not rest or ":" not in rest:
-            return "Cú pháp: `/ipa patch <offset_hex>:<bytes_hex>` (VD: `/ipa patch 0x104A20:1F2003D5`)"
+            return "Cú pháp: `/ipa patch <offset_hex>:<bytes_hex>` (VD: `/ipa patch 0x104A20:1F2003D5`)", None
         if not work_dir.exists():
-            return "⚠️ Hãy chạy `/ipa unpack` trước khi patch."
+            return "⚠️ Hãy chạy `/ipa unpack` trước khi patch.", None
         app_dirs = list((work_dir / "Payload").glob("*.app"))
         if not app_dirs:
-            return "❌ Không tìm thấy `Payload/*.app`."
+            return "❌ Không tìm thấy `Payload/*.app`.", None
         app_dir = app_dirs[0]
         binary_path = app_dir / app_dir.stem
         off_str, hex_str = rest.split(":", 1)
@@ -615,28 +631,37 @@ async def handle_ipa_command(chat_id: int, args: str) -> str:
         return (
             f"✅ Đã patch `{binary_path.name}` tại `0x{offset:X}`:\n"
             f"• Gốc: `{old_bytes.hex().upper()}`\n"
-            f"• Mới: `{patch_bytes.hex().upper()}`"
+            f"• Mới: `{patch_bytes.hex().upper()}`\n"
+            f"• Gõ `/ipa pack` để đóng gói và xuất tệp IPA về Telegram.",
+            None,
         )
 
-    if sub == "pack":
+    if sub in ("pack", "export"):
         if not work_dir.exists() or not (work_dir / "Payload").exists():
-            return "⚠️ Không tìm thấy thư mục `Payload` để đóng gói."
-        out_ipa = UPLOAD_DIR / f"{active.stem}_patched.ipa"
+            # Nếu chưa unpack thì kiểm tra xem active hiện tại có phải bản _patched.ipa sẵn không
+            if active.name.endswith("_patched.ipa") and active.exists():
+                return f"📦 Sẵn sàng xuất tệp `{active.name}` ({round(active.stat().st_size / (1024 * 1024), 2)} MB)...", active
+            return "⚠️ Chưa có thư mục `Payload` đã giải nén để đóng gói. Hãy chạy `/ipa unpack` trước.", None
+        base_stem = active.stem[:-8] if active.stem.endswith("_patched") else active.stem
+        out_ipa = UPLOAD_DIR / f"{base_stem}_patched.ipa"
         if out_ipa.exists():
             out_ipa.unlink()
-        out = await run_shell(f'zip -qr "{out_ipa}" Payload', cwd=work_dir, timeout=300)
+        out = await run_shell(f'zip -qr "{out_ipa}" Payload', cwd=work_dir, timeout=420)
+        if not out_ipa.exists():
+            return f"❌ Đóng gói IPA thất bại:\n{out}", None
         store.update_setting(chat_id, "active_file", str(out_ipa))
-        return f"📦 Đã đóng gói xong: `{out_ipa}` ({round(out_ipa.stat().st_size / (1024 * 1024), 2)} MB)\n{out}"
+        size_mb = round(out_ipa.stat().st_size / (1024 * 1024), 2)
+        return f"📦 Đã đóng gói xong `{out_ipa.name}` ({size_mb} MB), đang gửi về Telegram...", out_ipa
 
     if sub == "clean":
         if work_dir.exists():
             shutil.rmtree(work_dir, ignore_errors=True)
-        return f"🧹 Đã dọn sạch thư mục giải nén của `{active.name}`."
+        return f"🧹 Đã dọn sạch thư mục giải nén của `{active.name}`.", None
 
-    return "Lệnh hỗ trợ: `/ipa unpack | ls | grep | scan | patch | pack | clean`"
+    return "Lệnh hỗ trợ: `/ipa unpack | ls | grep | scan | patch | pack | clean`", None
 
 
-async def handle_apk_command(chat_id: int, args: str) -> str:
+async def handle_apk_command(chat_id: int, args: str) -> Tuple[str, Optional[Path]]:
     st = store.get_settings(chat_id)
     active = Path(st["active_file"]) if st["active_file"] else None
     if user_tools is not None and hasattr(user_tools, "apk_command"):
@@ -645,23 +670,26 @@ async def handle_apk_command(chat_id: int, args: str) -> str:
             if inspect.isawaitable(res):
                 res = await res
             if res:
-                return str(res)
+                return str(res), None
         except Exception as exc:
             logger.warning("tools.apk_command lỗi: %s", exc)
 
     if not active or not active.exists():
-        return "❌ Chưa có tệp `.apk` nào được nạp. Hãy gửi tệp `.apk` hoặc dùng `/loadfile <path>`."
+        return "❌ Chưa có tệp `.apk` nào được nạp. Hãy gửi tệp `.apk` hoặc dùng `/loadfile <path>`.", None
 
     sub = args.strip().split()[0].lower() if args.strip() else "decode"
     out_dir = EXTRACT_DIR / f"{active.stem}_apk"
     if sub == "decode":
         out = await run_shell(f'apktool d -f "{active}" -o "{out_dir}"', timeout=240)
-        return f"✅ Kết quả decode `{active.name}`:\n{out[:3500]}"
-    if sub == "build":
+        return f"✅ Kết quả decode `{active.name}`:\n{out[:3500]}", None
+    if sub in ("build", "pack"):
         out_apk = UPLOAD_DIR / f"{active.stem}_mod.apk"
         out = await run_shell(f'apktool b "{out_dir}" -o "{out_apk}"', timeout=240)
-        return f"📦 Kết quả build APK:\n{out[:3500]}"
-    return "Cú pháp: `/apk decode` hoặc `/apk build`"
+        if out_apk.exists():
+            store.update_setting(chat_id, "active_file", str(out_apk))
+            return f"📦 Đã build xong `{out_apk.name}`, đang gửi về Telegram...", out_apk
+        return f"📦 Kết quả build APK:\n{out[:3500]}", None
+    return "Cú pháp: `/apk decode` hoặc `/apk build`", None
 
 
 def format_help_text(chat_id: int) -> str:
@@ -673,12 +701,12 @@ def format_help_text(chat_id: int) -> str:
         "*Lệnh:*\n"
         "/help — bảng lệnh này\n"
         "/ipa — unpack / ls / grep / scan / patch / pack / clean\n"
-        "/apk — decode & crack APK Android\n"
-        "/files — xem & chọn tệp đang lưu | /loadfile <path>\n"
+        "/apk — decode & build APK Android\n"
+        "/files — xem tệp đang lưu | /loadfile <tên> | /sendfile <tên>\n"
         "/agent <mục_tiêu> — chạy Agent tự động chuỗi tool\n"
         "/theos — môi trường giả lập Theos | /run <cmd> — chạy bash\n"
         "/clear — xoá bộ nhớ | /history 20 | /export\n"
-        "/model `deepseek-chat` — đổi model | /models — danh sách model\n"
+        "/model `gemini-3.8-flash` — đổi model | /models — danh sách model\n"
         "/persona `coder` — đổi tính cách | /system <prompt>\n"
         "/temperature 0.4 | /stream off | /stats | /ping | /id\n\n"
         f"Chat id của bạn: `{chat_id}`"
@@ -831,14 +859,28 @@ async def process_update(session: aiohttp.ClientSession, update: Dict[str, Any])
 
         if cmd == "/ipa":
             await send_chat_action(session, chat_id, "typing")
-            res = await handle_ipa_command(chat_id, arg)
-            await send_text(session, chat_id, res, reply_to_message_id=msg_id)
+            res_text, file_to_send = await handle_ipa_command(chat_id, arg)
+            await send_text(session, chat_id, res_text, reply_to_message_id=msg_id)
+            if file_to_send and file_to_send.exists():
+                await send_chat_action(session, chat_id, "upload_document")
+                size_mb = round(file_to_send.stat().st_size / (1024 * 1024), 2)
+                try:
+                    await send_document(session, chat_id, file_to_send, caption=f"📦 {file_to_send.name} ({size_mb} MB)")
+                except Exception as exc:
+                    await send_text(session, chat_id, f"❌ Lỗi khi đẩy file IPA lên Telegram: {exc}")
             return
 
         if cmd == "/apk":
             await send_chat_action(session, chat_id, "typing")
-            res = await handle_apk_command(chat_id, arg)
-            await send_text(session, chat_id, res, reply_to_message_id=msg_id)
+            res_text, file_to_send = await handle_apk_command(chat_id, arg)
+            await send_text(session, chat_id, res_text, reply_to_message_id=msg_id)
+            if file_to_send and file_to_send.exists():
+                await send_chat_action(session, chat_id, "upload_document")
+                size_mb = round(file_to_send.stat().st_size / (1024 * 1024), 2)
+                try:
+                    await send_document(session, chat_id, file_to_send, caption=f"📦 {file_to_send.name} ({size_mb} MB)")
+                except Exception as exc:
+                    await send_text(session, chat_id, f"❌ Lỗi khi đẩy file APK lên Telegram: {exc}")
             return
 
         if cmd == "/files":
@@ -846,7 +888,7 @@ async def process_update(session: aiohttp.ClientSession, update: Dict[str, Any])
             if not files:
                 await send_text(session, chat_id, "📂 Thư mục lưu trữ đang trống.")
                 return
-            lines = ["📂 Danh sách tệp đang lưu (dùng `/loadfile <tên_file>` để chọn):"]
+            lines = ["📂 Danh sách tệp đang lưu (dùng `/loadfile <tên>` để nạp hoặc `/sendfile <tên>` để xuất về máy):"]
             for idx, f in enumerate(files[:25], 1):
                 sz = round(f.stat().st_size / (1024 * 1024), 2)
                 lines.append(f"{idx}. `{f.name}` ({sz} MB)")
@@ -863,6 +905,32 @@ async def process_update(session: aiohttp.ClientSession, update: Dict[str, Any])
                 return
             store.update_setting(chat_id, "active_file", str(candidate.resolve()))
             await send_text(session, chat_id, f"✅ Đã nạp tệp làm việc: `{candidate.resolve()}`", parse_mode="Markdown")
+            return
+
+        if cmd in ("/sendfile", "/getfile"):
+            st = store.get_settings(chat_id)
+            target = (
+                Path(arg)
+                if (arg and Path(arg).exists())
+                else (UPLOAD_DIR / arg if arg else (Path(st["active_file"]) if st["active_file"] else None))
+            )
+            if not target or not target.exists():
+                await send_text(
+                    session,
+                    chat_id,
+                    "❌ Không tìm thấy tệp để xuất. Dùng `/files` để xem tên tệp rồi gõ `/sendfile <tên_file>`.",
+                    parse_mode="Markdown",
+                )
+                return
+            size_mb = round(target.stat().st_size / (1024 * 1024), 2)
+            status = await send_text(session, chat_id, f"📤 Đang gửi `{target.name}` ({size_mb} MB) về Telegram...")
+            await send_chat_action(session, chat_id, "upload_document")
+            try:
+                await send_document(session, chat_id, target, caption=f"📦 {target.name} ({size_mb} MB)")
+                if status:
+                    await edit_text(session, chat_id, status["message_id"], f"✅ Đã gửi xong `{target.name}` ({size_mb} MB).")
+            except Exception as exc:
+                await send_text(session, chat_id, f"❌ Lỗi gửi tệp: {exc}")
             return
 
         if cmd == "/run":
@@ -923,7 +991,7 @@ async def process_update(session: aiohttp.ClientSession, update: Dict[str, Any])
         if cmd == "/model":
             if not arg:
                 st = store.get_settings(chat_id)
-                await send_text(session, chat_id, f"Model hiện tại: `{st['model']}`\nĐổi bằng: `/model gemini-2.0-flash`", parse_mode="Markdown")
+                await send_text(session, chat_id, f"Model hiện tại: `{st['model']}`\nĐổi bằng: `/model gemini-3.8-flash`", parse_mode="Markdown")
                 return
             store.update_setting(chat_id, "model", arg)
             await send_text(session, chat_id, f"✅ Đã đổi model sang `{arg}`", parse_mode="Markdown")
@@ -932,7 +1000,7 @@ async def process_update(session: aiohttp.ClientSession, update: Dict[str, Any])
         if cmd == "/models":
             models_list = (
                 "📋 Danh sách model gợi ý:\n"
-                "• `gemini-2.0-flash` (nhanh, hỗ trợ ảnh)\n"
+                "• `gemini-3.8-flash` (mặc định mới nhất, hỗ trợ ảnh)\n"
                 "• `gemini-2.5-pro` (suy luận sâu)\n"
                 "• `DeepSeek-V3-0324` (qua SambaNova/DeepSeek)\n"
                 "• `Meta-Llama-3.3-70B-Instruct`\n"
@@ -969,6 +1037,22 @@ async def process_update(session: aiohttp.ClientSession, update: Dict[str, Any])
             await send_text(session, chat_id, f"✅ Đã đặt stream = `{'on' if val else 'off'}`", parse_mode="Markdown")
             return
 
+    # 4. Tự động xuất file nếu người dùng nhắn yêu cầu xuất file IPA/APK bằng tiếng Việt
+    lower_text = text.lower()
+    if any(k in lower_text for k in ("xuất file ipa", "xuat file ipa", "gửi file ipa", "gui file ipa", "xuất ipa", "xuat ipa")):
+        await send_chat_action(session, chat_id, "typing")
+        res_text, file_to_send = await handle_ipa_command(chat_id, "pack")
+        await send_text(session, chat_id, res_text, reply_to_message_id=msg_id)
+        if file_to_send and file_to_send.exists():
+            await send_chat_action(session, chat_id, "upload_document")
+            size_mb = round(file_to_send.stat().st_size / (1024 * 1024), 2)
+            try:
+                await send_document(session, chat_id, file_to_send, caption=f"📦 {file_to_send.name} ({size_mb} MB)")
+            except Exception as exc:
+                await send_text(session, chat_id, f"❌ Lỗi khi đẩy file IPA lên Telegram: {exc}")
+        return
+
+    # 5. Nhắn tin hội thoại thông thường với AI
     await send_chat_action(session, chat_id, "typing")
     reply = await ask_llm(session, chat_id, text)
     store.add_message(chat_id, "user", text)
