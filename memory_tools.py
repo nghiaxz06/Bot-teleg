@@ -283,4 +283,4 @@ def extract_explicit_memory_phrases(text: str) -> List[str]:
                 if len(item) >= 3:
                     extracted.append(item)
                 break
-    return extracted
+    return extracted 
