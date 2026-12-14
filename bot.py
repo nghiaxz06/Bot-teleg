@@ -10,6 +10,7 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 import aiohttp
 
@@ -63,7 +64,6 @@ DB_PATH = BASE_DATA_DIR / "bot_state.db"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 EXTRACT_DIR.mkdir(parents=True, exist_ok=True)
 
-# Danh sách Chat ID được phép dùng bot (để trống = cho phép tất cả)
 _raw_admins = cfg("ADMIN_IDS", cfg("ALLOWED_USERS", ""))
 ADMIN_IDS: set[int] = set()
 if isinstance(_raw_admins, (list, tuple, set)):
@@ -89,15 +89,13 @@ CODE_EXTENSIONS = {
     ".yml", ".txt", ".md", ".js", ".ts", ".strings", ".entitlements",
 }
 
-ARCHIVE_EXTENSIONS = {".ipa", ".apk", ".zip", ".dylib", ".deb", ".so", ".jar"}
-
 ACTIVE_API_SERVER: str = DEFAULT_TG_API
 MAX_FILE_MB: int = 50
 START_TIME: float = time.time()
 
 
 # ==============================================================================
-# 1. LỚP LƯU TRỮ TRẠNG THÁI & LỊCH SỬ (TƯƠNG THÍCH db.py + FALLBACK SQLITE)
+# 1. LỚP LƯU TRỮ TRẠNG THÁI & LỊCH SỬ
 # ==============================================================================
 class StateStore:
     def __init__(self, db_path: Path):
@@ -208,16 +206,9 @@ store = StateStore(DB_PATH)
 
 
 # ==============================================================================
-# 2. CHUẨN HÓA ĐƯỜNG DẪN LOCAL BOT API (SỬA TRIỆT ĐỂ LỖI HTTP 404)
+# 2. CHUẨN HÓA ĐƯỜNG DẪN & KẾT NỐI LOCAL BOT API (CỔNG 8081 + 8082)
 # ==============================================================================
 def normalize_tg_file_path(file_path: str, token: str) -> str:
-    """
-    Khi TELEGRAM_LOCAL=1, telegram-bot-api trả về:
-      /var/lib/telegram-bot-api/<BOT_TOKEN>/documents/file_0.ipa
-    Hàm này cắt bỏ toàn bộ tiền tố tuyệt đối để giữ lại:
-      documents/file_0.ipa
-    Giúp URL {TG_API_SERVER}/file/bot{BOT_TOKEN}/{rel_path} tải thành công (HTTP 200).
-    """
     path = (file_path or "").strip()
     for marker in (f"/{token}/", f"/bot{token}/", f"{token}/", f"bot{token}/"):
         if marker in path:
@@ -227,7 +218,6 @@ def normalize_tg_file_path(file_path: str, token: str) -> str:
 
 
 async def detect_api_server(session: aiohttp.ClientSession) -> Tuple[str, int]:
-    """Kiểm tra kết nối Local Bot API lúc khởi động; tự lùi về api.telegram.org nếu lỗi."""
     if not RAW_TG_API_SERVER or RAW_TG_API_SERVER == DEFAULT_TG_API:
         return DEFAULT_TG_API, 50
 
@@ -250,7 +240,7 @@ async def detect_api_server(session: aiohttp.ClientSession) -> Tuple[str, int]:
 
 
 # ==============================================================================
-# 3. CÁC HÀM GIAO TIẾP TELEGRAM BOT API
+# 3. GIAO TIẾP TELEGRAM BOT API & TẢI TỆP QUA CỔNG 8082
 # ==============================================================================
 async def tg_call(
     session: aiohttp.ClientSession,
@@ -296,7 +286,6 @@ async def send_text(
             last_msg = res.get("result")
         except Exception as exc:
             if parse_mode:
-                # Lùi về plain text nếu lỗi parse Markdown
                 payload.pop("parse_mode", None)
                 res = await tg_call(session, "sendMessage", payload, timeout_sec=30)
                 last_msg = res.get("result")
@@ -354,37 +343,57 @@ async def download_tg_file(
     file_id: str,
     dest_name: str,
 ) -> Path:
-    info = await tg_call(session, "getFile", {"file_id": file_id}, timeout_sec=60)
+    info = await tg_call(session, "getFile", {"file_id": file_id}, timeout_sec=300)
     result = info.get("result", {})
     raw_file_path = result.get("file_path", "")
     if not raw_file_path:
         raise RuntimeError("Telegram không trả về file_path.")
 
     rel_path = normalize_tg_file_path(raw_file_path, BOT_TOKEN)
-    download_url = f"{ACTIVE_API_SERVER}/file/bot{BOT_TOKEN}/{rel_path}"
-    logger.info("Đang tải tệp từ: %s", download_url)
+    candidate_urls: List[str] = []
+
+    if ACTIVE_API_SERVER != DEFAULT_TG_API:
+        file_server_base = re.sub(r":\d+$", ":8082", ACTIVE_API_SERVER)
+        sub_path = (
+            raw_file_path.split("/var/lib/telegram-bot-api/", 1)[1].lstrip("/")
+            if "/var/lib/telegram-bot-api/" in raw_file_path
+            else f"{BOT_TOKEN}/{rel_path}"
+        )
+        encoded_sub = "/".join(quote(part) for part in sub_path.split("/"))
+        candidate_urls.append(f"{file_server_base}/{encoded_sub}")
+
+    encoded_rel = "/".join(quote(part) for part in rel_path.split("/"))
+    candidate_urls.append(f"{ACTIVE_API_SERVER}/file/bot{BOT_TOKEN}/{encoded_rel}")
 
     safe_name = os.path.basename(dest_name) or f"file_{int(time.time())}"
     dest_path = UPLOAD_DIR / safe_name
 
-    async with session.get(download_url, timeout=aiohttp.ClientTimeout(total=900)) as resp:
-        if resp.status != 200:
-            err_body = await resp.text()
-            logger.error("HTTP %s khi tải %s | raw_path=%s | body=%s", resp.status, download_url, raw_file_path, err_body[:200])
-            raise RuntimeError(f"Tải file từ Telegram lỗi HTTP {resp.status}")
+    last_err = "Không tải được tệp"
+    for download_url in candidate_urls:
+        logger.info("Đang tải tệp từ: %s", download_url)
+        try:
+            async with session.get(download_url, timeout=aiohttp.ClientTimeout(total=900)) as resp:
+                if resp.status != 200:
+                    err_body = await resp.text()
+                    logger.warning("HTTP %s khi tải %s | raw_path=%s | body=%s", resp.status, download_url, raw_file_path, err_body[:200])
+                    last_err = f"Tải file từ Telegram lỗi HTTP {resp.status}"
+                    continue
 
-        with open(dest_path, "wb") as f:
-            async for chunk in resp.content.iter_chunked(1024 * 1024):
-                f.write(chunk)
+                with open(dest_path, "wb") as f:
+                    async for chunk in resp.content.iter_chunked(1024 * 1024):
+                        f.write(chunk)
+                return dest_path
+        except Exception as exc:
+            logger.warning("Lỗi kết nối %s: %s", download_url, exc)
+            last_err = str(exc)
 
-    return dest_path
+    raise RuntimeError(last_err)
 
 
 # ==============================================================================
-# 4. KẾT NỐI LLM ĐA NGUỒN (TƯƠNG THÍCH llm.py + GEMINI / OPENAI-COMPATIBLE)
+# 4. KẾT NỐI LLM ĐA NGUỒN
 # ==============================================================================
 def _resolve_llm_credentials(model_name: str) -> Tuple[str, str, str]:
-    """Tự động chọn API key và endpoint hợp lệ từ biến môi trường Railway."""
     base_url = str(cfg("LLM_BASE_URL", "")).strip().rstrip("/")
     api_key = str(cfg("LLM_API_KEY", "")).strip()
     model = model_name.strip() or str(cfg("MODEL", "gemini-2.0-flash"))
@@ -433,7 +442,6 @@ async def ask_llm(
 
     history = store.get_history(chat_id, limit=16)
 
-    # 1. Thử gọi qua module llm.py của dự án nếu có
     if user_llm is not None and not image_b64:
         for fn_name in ("chat", "ask", "generate", "complete"):
             fn = getattr(user_llm, fn_name, None)
@@ -461,7 +469,6 @@ async def ask_llm(
                 except Exception as exc:
                     logger.warning("llm.%s lỗi (%s), chuyển sang client dự phòng.", fn_name, exc)
 
-    # 2. Client chuẩn OpenAI-compatible (Gemini / SambaNova / OpenAI / DeepSeek)
     base_url, api_key, model = _resolve_llm_credentials(st["model"])
     if not base_url or not api_key:
         return "❌ Chưa cấu hình API Key AI hợp lệ (hãy kiểm tra `GEMINI_KEY` hoặc `LLM_API_KEY` trên Railway)."
@@ -700,7 +707,6 @@ async def process_update(session: aiohttp.ClientSession, update: Dict[str, Any])
     document = msg.get("document")
     photos = msg.get("photo")
 
-    # 1. Xử lý khi người dùng gửi tệp đính kèm (.ipa, .apk, .dylib, .py, .x, .plist...)
     if document:
         file_id = document["file_id"]
         file_name = document.get("file_name") or f"file_{int(time.time())}"
@@ -719,7 +725,7 @@ async def process_update(session: aiohttp.ClientSession, update: Dict[str, Any])
         status_msg = await send_text(
             session,
             chat_id,
-            f"⏳ Đang tải `{file_name}` ({size_mb} MB) qua Local Bot API...",
+            f"⏳ Đang kéo `{file_name}` ({size_mb} MB) qua Local Bot API (cổng 8082)...",
             reply_to_message_id=msg_id,
         )
         try:
@@ -766,7 +772,6 @@ async def process_update(session: aiohttp.ClientSession, update: Dict[str, Any])
                 await send_text(session, chat_id, err_msg, reply_to_message_id=msg_id)
         return
 
-    # 2. Xử lý khi người dùng gửi ảnh (phân tích UI / lỗi)
     if photos:
         best_photo = photos[-1]
         await send_chat_action(session, chat_id, "typing")
@@ -784,7 +789,6 @@ async def process_update(session: aiohttp.ClientSession, update: Dict[str, Any])
     if not text:
         return
 
-    # 3. Xử lý các lệnh slash (/)
     if text.startswith("/"):
         cmd_parts = text.split(maxsplit=1)
         cmd = cmd_parts[0].split("@")[0].lower()
@@ -965,7 +969,6 @@ async def process_update(session: aiohttp.ClientSession, update: Dict[str, Any])
             await send_text(session, chat_id, f"✅ Đã đặt stream = `{'on' if val else 'off'}`", parse_mode="Markdown")
             return
 
-    # 4. Nhắn tin hội thoại thông thường với AI
     await send_chat_action(session, chat_id, "typing")
     reply = await ask_llm(session, chat_id, text)
     store.add_message(chat_id, "user", text)
@@ -986,7 +989,6 @@ async def run_bot() -> None:
     async with aiohttp.ClientSession(connector=connector) as session:
         ACTIVE_API_SERVER, MAX_FILE_MB = await detect_api_server(session)
 
-        # Xóa webhook cũ nếu có để chạy polling ổn định
         try:
             await tg_call(session, "deleteWebhook", {"drop_pending_updates": False}, timeout_sec=15)
         except Exception as exc:
