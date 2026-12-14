@@ -473,4 +473,4 @@ def auto_patch_and_repack(
         remove_path_safe(out_path)
         return "\n".join(logs) + f"\nLỗi đóng gói: {e}", None
     finally:
-        remove_path_safe(extract_dir) 
+        remove_path_safe(extract_dir)
