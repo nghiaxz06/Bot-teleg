@@ -44,6 +44,13 @@ from ipa_tools import (
     unpack_ipa_workspace,
 )
 from live_ui import LiveStatusCard
+from macho_patch import (
+    find_checks,
+    patch_func_return,
+    gen_frida_script,
+    gen_logos_hooks,
+)
+from smali_patch import crack_apk as crack_apk_smali, scan_decoded as scan_apk_decoded
 from memory_tools import BotMemoryStore, extract_explicit_memory_phrases
 from theos_sim import TheosTerminalSimulator
 
@@ -87,7 +94,7 @@ def _parse_admin_ids(raw: str) -> Set[int]:
 
 
 ADMIN_IDS: Set[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
-OWNER_USERNAME = os.getenv("OWNER_USERNAME", "nguyen_van_nghia").strip().lstrip("@").lower()
+OWNER_USERNAME = os.getenv("OWNER_USERNAME", "Nguyen_Van_Nghia").strip().lstrip("@").lower()
 
 
 def _is_owner(user: Any) -> bool:
@@ -248,6 +255,8 @@ Danh sách tool hợp lệ:
 - "write_text_file": Ghi đè nội dung text vào 1 file trong workspace. args: {"rel_path": "đường dẫn tương đối", "content": "nội dung mới"}
 - "patch_hex": Thay thế chuỗi hex trên file binary/dylib trong workspace. args: {"rel_path": "đường dẫn tương đối", "old_hex": "...", "new_hex": "..."}
 - "auto_patch_ipa": Giải nén, tự động patch các hàm kiểm tra license/vip trên Mach-O ARM64 bằng LIEF và đóng gói lại `.ipa`. args: {"keywords": ["isvip", "checklicense"]}
+- "auto_crack_apk": Crack APK Android: decode smali → tìm & patch hàm isVip/isPremium/checkLicense → build → zipalign → ký lại. args: {"keywords": ["isvip"], "value": 1, "scan_only": false}
+- "scan_macho": Quét Mach-O (iOS) tìm hàm check license thật qua string → xref → disasm, in candidate + sinh Frida script. args: {"keywords": ["isvip"]}
 - "pack_ipa": Đóng gói workspace hiện tại thành file `.ipa` mới để gửi cho anh Nghĩa. args: {}
 - "macos_build": Kích hoạt workflow build trên môi trường macOS (GitHub Actions macOS runner). args: {"target": "dylib|ipa|ios-tweak", "note": "ghi chú build"}
 - "shell": Chạy lệnh bash ngắn trong thư mục workspace (tối đa 30s). args: {"cmd": "lệnh bash"}
@@ -658,6 +667,66 @@ def _exec_agent_tool_sync(
         if out_path and os.path.exists(out_path):
             produced_files.append(out_path)
         return msg_log
+
+    if tool_name == "auto_crack_apk":
+        if not fp or not os.path.exists(fp) or not fp.lower().endswith(".apk"):
+            return "Lỗi: Cần tệp `.apk` hợp lệ để auto_crack_apk."
+        kws = args.get("keywords")
+        kw_list = [str(k) for k in kws] if isinstance(kws, list) and kws else None
+        try:
+            val = int(args.get("value", 1))
+        except Exception:
+            val = 1
+        ok_a, msg_a, out_apk = crack_apk_smali(
+            fp, OUTPUT_DIR, keywords=kw_list, value=val,
+            scan_only=bool(args.get("scan_only", False)),
+        )
+        if ok_a and out_apk and os.path.exists(out_apk):
+            produced_files.append(out_apk)
+        return msg_a
+
+    if tool_name == "scan_macho":
+        if not fp or not os.path.exists(fp):
+            return "Lỗi: Chưa có tệp nào đang chọn."
+        ws_dir = get_ipa_workspace_dir(fp)
+        targets = []
+        scan_roots = [r for r in (ws_dir, os.path.dirname(fp) or UPLOAD_DIR, UPLOAD_DIR) if r]
+
+        def _is_macho(p: str) -> bool:
+            try:
+                with open(p, "rb") as fh:
+                    return fh.read(4) in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+            except Exception:
+                return False
+
+        if os.path.isfile(fp) and _is_macho(fp):
+            targets.append(fp)
+        seen = set(targets)
+        for root_dir in scan_roots:
+            if not os.path.isdir(root_dir):
+                continue
+            for root, _, files in os.walk(root_dir):
+                for fn in files:
+                    if fn.lower().endswith((".dylib", ".so")) or not os.path.splitext(fn)[1]:
+                        p = os.path.join(root, fn)
+                        if p in seen:
+                            continue
+                        if _is_macho(p):
+                            targets.append(p)
+                            seen.add(p)
+                if len(targets) >= 6:
+                    break
+        if not targets:
+            return "Không tìm thấy binary Mach-O trong workspace."
+        kws = args.get("keywords")
+        kw_list = [str(k) for k in kws] if isinstance(kws, list) and kws else None
+        chunks = []
+        for t in targets[:4]:
+            cands, lg = find_checks(t, kw_list)
+            chunks.append(f"**{os.path.basename(t)}**\n{lg[:1200]}")
+            if cands:
+                chunks.append("Frida:\n```js\n" + gen_frida_script(cands[:4])[:1200] + "\n```")
+        return "\n".join(chunks)[:3500]
 
     if tool_name == "pack_ipa":
         if not fp or not os.path.exists(fp):
@@ -1099,7 +1168,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}* (Chủ nhân / Admin).\n"
         f"Giới hạn nhận file: `{limit_mb} MB` | Budget disk: `{MAX_UPLOAD_DIR_MB} MB` | Agent max steps: `{MAX_AGENT_STEPS}`.\n"
-        "Lệnh: `/agent`, `/macos`, `/ipa`, `/files`, `/loadfile`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
+        "Lệnh: `/agent`, `/macos`, `/ipa`, `/apk`, `/files`, `/loadfile`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
 
@@ -1224,6 +1293,16 @@ async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         out = await asyncio.to_thread(patch_workspace_hex_or_file, fp, args[1], args[2], args[3])
         await _reply_md(update.message, out)
+    elif sub == "scan":
+        kws = [p.strip() for p in args[1].split(",") if p.strip()] if len(args) > 1 else None
+        wait_msg = await update.message.reply_text("⏳ Đang quét Mach-O tìm hàm check license...")
+        card = LiveStatusCard(wait_msg, "Quét Mach-O", total_steps=2)
+        await card.update(step=1, state="find_checks", log_line=os.path.basename(fp), force=True)
+        out = await asyncio.to_thread(_exec_agent_tool_sync, uid, "scan_macho", {"keywords": kws}, [])
+        await card.update(step=2, state="Hoàn tất", log_line="đã quét", done=True, force=True)
+        await _reply_md(update.message, out)
+    elif sub == "apk":
+        await cmd_apk(update, context)
     elif sub == "clean":
         cleaned = await asyncio.to_thread(cleanup_ipa_artifacts, fp, False)
         await _reply_md(update.message, f"Đã dọn thư mục tạm/workspace: `{', '.join(cleaned) or 'không có'}`.")
@@ -1244,15 +1323,65 @@ async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await _cleanup_after_ipa_job(fp, out_path, keep_output=False, protected=[fp])
     else:
         await update.message.reply_text(
-            "**Lệnh mổ/sửa/đóng gói IPA:**\n"
+            "**Lệnh mổ/sửa/đóng gói IPA (và APK):**\n"
             "- `/ipa unpack` — giải nén file hiện tại vào workspace\n"
             "- `/ipa ls [.dylib|.plist]` — liệt kê file trong workspace\n"
             "- `/ipa grep <từ_khóa>` — tìm chuỗi trong workspace\n"
             "- `/ipa patch_hex <file_rel> <old_hex> <new_hex>` — ghi đè hex\n"
+            "- `/ipa scan [kw1,kw2]` — quét Mach-O tìm hàm check license thật → in candidate + Frida script\n"
             "- `/ipa pack` — đóng gói lại thành `.ipa`, xuất file và dọn tạm\n"
-            "- `/ipa clean` — xóa ngay thư mục giải nén/workspace tạm",
+            "- `/ipa clean` — xóa ngay thư mục giải nén/workspace tạm\n"
+            "- `/apk [scan] [kw1,kw2]` — crack license APK Android (decode smali → patch → ký lại)",
             parse_mode="Markdown",
         )
+
+
+async def cmd_apk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or not await _ensure_admin(update, reply_deny=True):
+        return
+    uid = update.effective_user.id
+    fp = user_files.get(uid)
+    if not fp or not os.path.exists(fp):
+        await update.message.reply_text("Chưa có tệp nào đang chọn. Gửi file `.apk` trước đã.")
+        return
+    if not fp.lower().endswith(".apk"):
+        await update.message.reply_text("Tệp đang chọn không phải `.apk`. Dùng `/files <stt>` để chọn đúng file.")
+        return
+
+    args = context.args or []
+    scan_only = False
+    kws = None
+    for a in args:
+        al = a.lower()
+        if al in ("scan", "--scan", "-s"):
+            scan_only = True
+        elif al in ("crack", "--crack", "-c"):
+            scan_only = False
+        else:
+            kws = [p.strip() for p in a.split(",") if p.strip()]
+
+    wait_msg = await update.message.reply_text(
+        "⏳ Đang mổ APK: decode smali → định vị hàm VIP/license..."
+    )
+    card = LiveStatusCard(wait_msg, "Crack APK", total_steps=4)
+    await card.update(step=1, state="apktool decode", log_line=os.path.basename(fp), force=True)
+    ok, msg, out_apk = await asyncio.to_thread(
+        crack_apk_smali, fp, OUTPUT_DIR, kws, 1, scan_only
+    )
+    await card.update(
+        step=4, state="Hoàn tất" if ok else "Lỗi",
+        log_line=(msg or "")[:90].replace("\n", " "),
+        done=ok, error=None if ok else (msg or "")[:200], force=True,
+    )
+    await _reply_md(update.message, msg or "(không có log)")
+    if ok and out_apk and os.path.exists(out_apk):
+        with open(out_apk, "rb") as fh:
+            await context.bot.send_document(
+                chat_id=update.message.chat_id,
+                document=fh,
+                filename=os.path.basename(out_apk),
+                caption="APK đã crack + ký lại (v1/v2/v3).",
+            )
 
 
 async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1759,7 +1888,7 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     cmd = update.message.text.split()[0]
     await update.message.reply_text(
         f"Lệnh `{cmd}` không tồn tại.\n"
-        "Lệnh hỗ trợ: `/agent`, `/macos`, `/ipa`, `/files`, `/loadfile`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
+        "Lệnh hỗ trợ: `/agent`, `/macos`, `/ipa`, `/apk`, `/files`, `/loadfile`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
 
@@ -1845,6 +1974,7 @@ def main() -> None:
     app.add_handler(CommandHandler("macos", cmd_macos))
     app.add_handler(CommandHandler("agent", cmd_agent))
     app.add_handler(CommandHandler("ipa", cmd_ipa))
+    app.add_handler(CommandHandler("apk", cmd_apk))
     app.add_handler(CommandHandler("files", cmd_files))
     app.add_handler(CommandHandler("skills", cmd_skills))
     app.add_handler(CommandHandler("remember", cmd_remember))
