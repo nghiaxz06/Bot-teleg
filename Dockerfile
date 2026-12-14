@@ -16,7 +16,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-RUN mkdir -p /data/uploads
+RUN mkdir -p /data/uploads /data/output
 
 CMD ["python", "main.py"]
-```[span_1](start_span)[span_1](end_span)
