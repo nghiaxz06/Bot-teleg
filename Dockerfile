@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN git clone --recursive --depth 1 https://github.com/tdlib/telegram-bot-api.git /src \
     && mkdir -p /src/build && cd /src/build \
     && cmake -DCMAKE_BUILD_TYPE=Release .. \
-    && cmake --build . --target telegram-bot-api -j"$(nproc)" \
+    && cmake --build . --target telegram-bot-api -j2 \
     && strip /src/build/telegram-bot-api
 
 FROM python:3.11-slim
