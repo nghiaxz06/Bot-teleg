@@ -1563,50 +1563,61 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     limit_mb = MAX_TG_DOWNLOAD // (1024 * 1024)
+    sz_mb = (doc.file_size or 0) / (1024 * 1024)
     if doc.file_size and doc.file_size > MAX_TG_DOWNLOAD:
-        sz_mb = doc.file_size / (1024 * 1024)
-        hint_api = (
-            "Hãy trỏ `TG_API_SERVER` / `BOT_API_URL` tới Local Bot API server (`--local`) để nâng giới hạn lên 2000 MB, "
-            "hoặc dùng `/run curl -L ...` tải file trực tiếp vào `/data/uploads` rồi `/loadfile`."
+        warn_text = (
+            f"⚠️ File {sz_mb:.1f} MB cần Local Bot API server (`--local`) mới nhận được trực tiếp qua Telegram!"
             if not TG_API_SERVER
-            else "File vượt quá giới hạn 2000 MB của Local Bot API."
+            else f"⚠️ File {sz_mb:.1f} MB vượt quá giới hạn {limit_mb} MB của Local Bot API."
         )
-        await msg.reply_text(
-            f"Tệp `{name}` nặng `{sz_mb:.1f} MB`, vượt giới hạn `{limit_mb} MB` hiện tại.\n{hint_api}",
-            parse_mode="Markdown",
-        )
+        await msg.reply_text(warn_text, parse_mode="Markdown")
         return
 
-    msg_wait = await msg.reply_text(f"⏳ Đang nhận `{name}`...", parse_mode="Markdown")
-    card = LiveStatusCard(msg_wait, f"Nhận tệp: {name}", total_steps=2)
-    await card.update(step=1, state="Đang tải về server", log_line=f"File: {name}", force=True)
+    bar_init = "[████░░░░░░░░░░░░░░░░]"
+    msg_wait = await msg.reply_text(
+        f"⏳ Đang nhận `{name}`...\n`{bar_init}` `{sz_mb:.1f} MB`",
+        parse_mode="Markdown",
+    )
     try:
         f = await context.bot.get_file(doc.file_id)
         if f.file_size and f.file_size > MAX_TG_DOWNLOAD:
-            await card.update(state="Vượt giới hạn", error=f"File > {limit_mb} MB", force=True)
+            await msg_wait.edit_text(
+                f"⚠️ File {sz_mb:.1f} MB cần Local Bot API server (`--local`) mới nhận được trực tiếp qua Telegram!",
+                parse_mode="Markdown",
+            )
             return
+
+        bar_mid = "[████████████░░░░░░░░]"
+        await msg_wait.edit_text(
+            f"⏳ Đang nhận `{name}`...\n`{bar_mid}` `{sz_mb:.1f} MB`",
+            parse_mode="Markdown",
+        )
+
         filepath = os.path.join(UPLOAD_DIR, f"{user_id}_{int(time.time())}_{name}")
         await f.download_to_drive(custom_path=filepath)
-        await card.update(step=2, state="Đang lưu & dọn budget", log_line=f"Đã lưu -> {os.path.basename(filepath)}", force=True)
+
         await asyncio.to_thread(enforce_disk_budget, UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES, [filepath])
         kept = _register_user_file(user_id, filepath)
         await asyncio.to_thread(memory_store.save_message, user_id, "user", f"[File uploaded]: {name}")
 
+        real_mb = os.path.getsize(filepath) / (1024 * 1024)
+        bar_done = "[████████████████████]"
         keyboard = [
-            [InlineKeyboardButton("Chạy Agent mổ & xử lý file", callback_data="action_agent")],
-            [InlineKeyboardButton("Soi cấu trúc tệp", callback_data="action_inspect")],
-            [InlineKeyboardButton("Auto Patch & Xuất IPA", callback_data="action_patch")],
-            [InlineKeyboardButton("Quét tìm Key/URL", callback_data="action_scan")],
-            [InlineKeyboardButton("Hủy tệp hiện tại", callback_data="action_cancel")],
+            [InlineKeyboardButton("🤖 Chạy Agent mổ & xử lý file", callback_data="action_agent")],
+            [InlineKeyboardButton("🔍 Soi cấu trúc tệp", callback_data="action_inspect")],
+            [InlineKeyboardButton("🛠 Auto Patch & Xuất IPA", callback_data="action_patch")],
+            [InlineKeyboardButton("🔑 Quét tìm Key/URL", callback_data="action_scan")],
+            [InlineKeyboardButton("❌ Hủy tệp hiện tại", callback_data="action_cancel")],
         ]
-        sz_mb = os.path.getsize(filepath) / (1024 * 1024)
         await msg_wait.edit_text(
-            f"✅ Đã nhận `{name}` (`{sz_mb:.1f} MB`, giữ `{len(kept)}` tệp, budget `{MAX_UPLOAD_DIR_MB} MB`). Chọn thao tác:",
+            f"⏳ Đã nhận `{name}` (`{real_mb:.1f} MB`, giữ `{len(kept)}` tệp)\n"
+            f"`{bar_done}` `{real_mb:.1f} MB`\n\n"
+            f"⚡ Nhận tệp thành công! Chọn thao tác:",
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown",
         )
     except Exception as e:
-        await card.update(state="Lỗi tải file", error=str(e), force=True)
+        await msg_wait.edit_text(f"❌ Lỗi tải tệp `{name}`: `{e}`", parse_mode="Markdown")
 
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
