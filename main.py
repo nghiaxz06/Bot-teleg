@@ -59,6 +59,7 @@ log = logging.getLogger("mani")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 TG_API_SERVER = (os.getenv("TG_API_SERVER") or os.getenv("BOT_API_URL") or "").strip()
+ACTIVE_TG_API_SERVER = ""
 
 CUSTOM_AI_BASE = os.getenv(
     "CUSTOM_AI_BASE", "https://compiled-muscles-titten-lecture.trycloudflare.com/v1"
@@ -187,7 +188,7 @@ PROVIDERS: List[Dict[str, Any]] = [
 ]
 PROVIDERS = [p for p in PROVIDERS if p.get("key") and p.get("base")]
 
-MAX_TG_DOWNLOAD = (2000 * 1024 * 1024) if TG_API_SERVER else (50 * 1024 * 1024)
+MAX_TG_DOWNLOAD = 50 * 1024 * 1024
 MAX_UPLOAD_DIR_MB = max(50, int(os.getenv("MAX_UPLOAD_DIR_MB", "450")))
 MAX_UPLOAD_DIR_BYTES = MAX_UPLOAD_DIR_MB * 1024 * 1024
 MAX_HISTORY = 6
@@ -277,6 +278,17 @@ user_skills: Dict[int, str] = {}
 user_files: Dict[int, str] = {}
 user_files_list: Dict[int, List[str]] = {}
 active_live_cards: Dict[int, LiveStatusCard] = {}
+
+
+def _check_tg_api_server(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        r = requests.get(url.rstrip("/"), timeout=3)
+        return r.status_code < 500
+    except Exception as e:
+        log.warning("TG_API_SERVER (%s) chưa phản hồi (%s)", url, e)
+        return False
 
 
 def _get_http_client() -> httpx.AsyncClient:
@@ -1165,9 +1177,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _ensure_admin(update, reply_deny=True):
         return
     limit_mb = MAX_TG_DOWNLOAD // (1024 * 1024)
+    api_mode = f"Local (`{ACTIVE_TG_API_SERVER}`)" if ACTIVE_TG_API_SERVER else "Mặc định (`api.telegram.org`)"
     await update.message.reply_text(
         f"Xin chào *{update.effective_user.first_name}* (Chủ nhân / Admin).\n"
-        f"Giới hạn nhận file: `{limit_mb} MB` | Budget disk: `{MAX_UPLOAD_DIR_MB} MB` | Agent max steps: `{MAX_AGENT_STEPS}`.\n"
+        f"Bot API: {api_mode} | Giới hạn nhận file: `{limit_mb} MB` | Budget disk: `{MAX_UPLOAD_DIR_MB} MB`.\n"
         "Lệnh: `/agent`, `/macos`, `/ipa`, `/apk`, `/files`, `/loadfile`, `/skills`, `/remember`, `/memories`, `/forget`, `/coding_ctx`, `/theos`, `/geo`, `/cf`, `/clear_dead`, `/run`, `/reset`.",
         parse_mode="Markdown",
     )
@@ -1311,7 +1324,14 @@ async def cmd_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         card = LiveStatusCard(wait_msg, "Đóng gói IPA", total_steps=2)
         await card.update(step=1, state="Đang nén workspace", log_line=os.path.basename(fp), force=True)
         ok, info, out_path = await asyncio.to_thread(pack_workspace_to_ipa, fp, OUTPUT_DIR, MAX_UPLOAD_DIR_BYTES)
-        await card.update(step=2, state="Hoàn tất" if ok else "Lỗi", log_line=info[:80], done=ok, error=None if ok else info, force=True)
+        await card.update(
+            step=2,
+            state="Hoàn tất" if ok else "Lỗi",
+            log_line=info[:80],
+            done=ok,
+            error=None if ok else info,
+            force=True,
+        )
         if ok and out_path and os.path.exists(out_path):
             with open(out_path, "rb") as fh:
                 await context.bot.send_document(
@@ -1369,9 +1389,12 @@ async def cmd_apk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         crack_apk_smali, fp, OUTPUT_DIR, kws, 1, scan_only
     )
     await card.update(
-        step=4, state="Hoàn tất" if ok else "Lỗi",
+        step=4,
+        state="Hoàn tất" if ok else "Lỗi",
         log_line=(msg or "")[:90].replace("\n", " "),
-        done=ok, error=None if ok else (msg or "")[:200], force=True,
+        done=ok,
+        error=None if ok else (msg or "")[:200],
+        force=True,
     )
     await _reply_md(update.message, msg or "(không có log)")
     if ok and out_apk and os.path.exists(out_apk):
@@ -1565,11 +1588,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     limit_mb = MAX_TG_DOWNLOAD // (1024 * 1024)
     sz_mb = (doc.file_size or 0) / (1024 * 1024)
     if doc.file_size and doc.file_size > MAX_TG_DOWNLOAD:
-        warn_text = (
-            f"⚠️ File {sz_mb:.1f} MB cần Local Bot API server (`--local`) mới nhận được trực tiếp qua Telegram!"
-            if not TG_API_SERVER
-            else f"⚠️ File {sz_mb:.1f} MB vượt quá giới hạn {limit_mb} MB của Local Bot API."
-        )
+        if ACTIVE_TG_API_SERVER:
+            warn_text = f"⚠️ File {sz_mb:.1f} MB vượt quá giới hạn {limit_mb} MB của Local Bot API."
+        elif TG_API_SERVER:
+            warn_text = (
+                f"⚠️ File {sz_mb:.1f} MB vượt giới hạn 50 MB do `TG_API_SERVER` (`{TG_API_SERVER}`) chưa kết nối được."
+            )
+        else:
+            warn_text = f"⚠️ File {sz_mb:.1f} MB cần Local Bot API server (`--local`) mới nhận được trực tiếp qua Telegram!"
         await msg.reply_text(warn_text, parse_mode="Markdown")
         return
 
@@ -1720,7 +1746,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 MAX_UPLOAD_DIR_BYTES,
                 MAX_UPLOAD_DIR_MB,
             )
-            await card.update(step=2, state="Đang xuất IPA", log_line=msg_log.splitlines()[0][:80] if msg_log else "Done", force=True)
+            await card.update(
+                step=2,
+                state="Đang xuất IPA",
+                log_line=msg_log.splitlines()[0][:80] if msg_log else "Done",
+                force=True,
+            )
             summary_note = msg_log.splitlines()[0] if msg_log else "Đã chạy patch IPA"
             await asyncio.to_thread(memory_store.add_app_note, user_id, app_key, f"Patch: {summary_note}")
             if not out_path:
@@ -1961,6 +1992,7 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def main() -> None:
+    global ACTIVE_TG_API_SERVER, MAX_TG_DOWNLOAD
     if not BOT_TOKEN:
         raise SystemExit("Thiếu BOT_TOKEN")
     cleanup_upload_dir(UPLOAD_DIR, MAX_UPLOAD_DIR_BYTES)
@@ -1974,9 +2006,16 @@ def main() -> None:
         .write_timeout(60)
         .pool_timeout(15)
     )
-    if TG_API_SERVER:
-        base = TG_API_SERVER.rstrip("/")
-        builder = builder.base_url(f"{base}/bot").base_file_url(f"{base}/file/bot")
+    if TG_API_SERVER and _check_tg_api_server(TG_API_SERVER):
+        ACTIVE_TG_API_SERVER = TG_API_SERVER.rstrip("/")
+        MAX_TG_DOWNLOAD = 2000 * 1024 * 1024
+        builder = builder.base_url(f"{ACTIVE_TG_API_SERVER}/bot").base_file_url(f"{ACTIVE_TG_API_SERVER}/file/bot")
+        log.info("Đã kết nối Local Bot API: %s (limit 2000 MB)", ACTIVE_TG_API_SERVER)
+    else:
+        ACTIVE_TG_API_SERVER = ""
+        MAX_TG_DOWNLOAD = 50 * 1024 * 1024
+        if TG_API_SERVER:
+            log.warning("TG_API_SERVER=%s chưa kết nối được -> tạm dùng API mặc định (50 MB).", TG_API_SERVER)
 
     app = builder.build()
 
